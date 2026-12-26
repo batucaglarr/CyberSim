@@ -73,9 +73,16 @@ export default function ScoreBreakdown({
   return (
     <>
       {!hideTitle && (
-        <h2 className="section-title" style={{ marginBottom: 20 }}>
+        <h2 className="section-title" style={{ marginBottom: 6 }}>
           Why {name} scores {risk.risk_score.toFixed(1)}
         </h2>
+      )}
+      {!hideTitle && (
+        /* The score is a reading of recent vulnerabilities only. Documented
+           attacks are shown separately and never feed into it. */
+        <p style={{ margin: '0 0 18px', color: 'var(--mute)' }}>
+          Based on recent vulnerabilities
+        </p>
       )}
       <ScoreBar parts={parts} height={layout === 'columns' ? 92 : 48} />
 

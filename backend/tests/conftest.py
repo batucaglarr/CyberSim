@@ -27,7 +27,7 @@ from sqlalchemy.ext.asyncio import (  # noqa: E402
 
 from backend.db import get_session  # noqa: E402
 from backend.main import app  # noqa: E402
-from backend.models import CVE, SectorScore  # noqa: E402
+from backend.models import CVE, CveSector, SectorScore  # noqa: E402
 
 NOW = datetime.now(timezone.utc)
 
@@ -94,6 +94,9 @@ async def session_factory():
         # column and has its own tests.
         await conn.run_sync(CVE.__table__.create)
         await conn.run_sync(SectorScore.__table__.create)
+        # cve_sectors only: cisa_advisories uses a Postgres ARRAY column that
+        # SQLite cannot build, and no API endpoint reads that table directly.
+        await conn.run_sync(CveSector.__table__.create)
     factory = async_sessionmaker(bind=engine, expire_on_commit=False)
     try:
         yield factory

@@ -15,12 +15,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import and_, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from .actors import KNOWN_ATTACKS, actors_for_sector
 from .classification import SECTOR_KEYWORDS, compute_risk_scores, severity_label
 from .config import settings
 from .db import engine, get_session
 from .logging_config import get_logger
 from .mitre import TACTIC_ORDER, tactic_label, technique_url
-from .models import CVE, MitreTechnique, SectorScore, SyncLog
+from .models import CVE, CisaAdvisory, CveSector, MitreTechnique, SectorScore, SyncLog
 from .sync import bootstrap_initial_sync, build_scheduler
 
 log = get_logger("api")
@@ -114,7 +115,38 @@ def _cve_row(row: CVE) -> dict:
         ),
         "enriched_at": row.enriched_at.isoformat() if row.enriched_at else None,
         "nvd_url": f"https://nvd.nist.gov/vuln/detail/{row.cve_id}",
+        # Filled in by _attach_sector_evidence where the caller needs it: every
+        # sector this CVE belongs to and what put it there.
+        "sectors": None,
     }
+
+
+async def _attach_sector_evidence(session: AsyncSession, rows: list[dict]) -> None:
+    """Add each CVE's sectors, with the rule and advisory behind them.
+
+    This is why a CVE appears under a sector: a CISA advisory (with its link),
+    a CPE vendor match, or a description keyword.
+    """
+    ids = [r["id"] for r in rows]
+    if not ids:
+        return
+    found = (await session.execute(
+        select(CveSector.cve_id, CveSector.sector, CveSector.source,
+               CveSector.evidence, CveSector.advisory_id, CveSector.advisory_url)
+        .where(CveSector.cve_id.in_(ids))
+    )).all()
+    by_cve: dict[str, list[dict]] = {}
+    for cve_id, sector, source, evidence, advisory_id, advisory_url in found:
+        by_cve.setdefault(cve_id, []).append({
+            "sector": sector,
+            "source": source,              # cisa | cpe | keyword
+            "evidence": evidence,
+            "advisory_id": advisory_id,
+            "advisory_url": advisory_url,
+        })
+    for row in rows:
+        row["sectors"] = sorted(by_cve.get(row["id"], []),
+                                key=lambda s: s["sector"])
 
 
 async def _load_cves(session: AsyncSession) -> list[dict]:
@@ -122,9 +154,40 @@ async def _load_cves(session: AsyncSession) -> list[dict]:
     return [_cve_to_dict(r) for r in rows]
 
 
+async def _load_cves_for_scoring(session: AsyncSession) -> list[dict]:
+    """CVEs expanded over their sector memberships, for scoring only.
+
+    A CVE can sit in more than one sector once CISA advisories are in play, so
+    it appears here once per sector it belongs to. Counts that describe the
+    whole set — totals, severity breakdowns, the trend — must keep using
+    _load_cves, where every CVE appears exactly once.
+    """
+    cves = await _load_cves(session)
+    memberships = (await session.execute(
+        select(CveSector.cve_id, CveSector.sector))).all()
+    if not memberships:
+        return cves
+    by_id = {c["id"]: c for c in cves}
+    rows = [{**by_id[cve_id], "sector": sector}
+            for cve_id, sector in memberships if cve_id in by_id]
+    claimed = {cve_id for cve_id, _ in memberships}
+    rows += [c for c in cves if c["id"] not in claimed]
+    return rows
+
+
 # ─── CVE list: filtering, counts and paging ───────────────────────
 NEW_WINDOW_HOURS = 24
 SECTOR_OPTIONS = ["All", *SECTOR_KEYWORDS.keys(), "Unclassified"]
+
+
+def _canonical_sector(name: str | None) -> str | None:
+    """Accept 'energy', 'Energy', 'ENERGY' and return our stored spelling."""
+    if not name:
+        return None
+    for known in SECTOR_KEYWORDS:
+        if known.lower() == name.strip().lower():
+            return known
+    return None
 SEVERITY_OPTIONS = ["All", "Critical", "High", "Medium", "Low", "Unscored"]
 SHOW_OPTIONS = ["Everything", "Used in attacks", "New in 24 hours"]
 MAX_PAGE_SIZE = 500
@@ -135,12 +198,26 @@ def _new_cutoff(hours: int = NEW_WINDOW_HOURS) -> datetime:
 
 
 def _sector_clause(sector: str | None):
-    """`Unclassified` means sector IS NULL — not a sector named 'Unclassified'."""
+    """Filter on resolved sector memberships, so the list agrees with the score.
+
+    A CVE named by a CISA advisory for two sectors belongs to both, and must
+    appear under both here as well — otherwise a sector's own list would be
+    shorter than the CVE count its score was computed from.
+
+    `Unclassified` means it has no membership at all, not a sector named
+    'Unclassified'.
+    """
     if not sector or sector.lower() == "all":
         return None
+    member = select(CveSector.cve_id).where(CveSector.cve_id == CVE.cve_id)
     if sector.lower() == "unclassified":
-        return CVE.sector.is_(None)
-    return func.lower(CVE.sector) == sector.lower()
+        # Fall back to the column while cve_sectors is still empty (before the
+        # first resolve run), so the filter never silently returns everything.
+        return and_(CVE.sector.is_(None), ~member.exists())
+    return or_(
+        member.where(func.lower(CveSector.sector) == sector.lower()).exists(),
+        and_(~member.exists(), func.lower(CVE.sector) == sector.lower()),
+    )
 
 
 def _severity_clause(severity: str | None):
@@ -287,8 +364,11 @@ async def list_cves(
     stmt = stmt.order_by(*_order_by(sort)).limit(page_size).offset((page - 1) * page_size)
     rows = (await session.execute(stmt)).scalars().all()
 
+    items = [_cve_row(r) for r in rows]
+    await _attach_sector_evidence(session, items)
+
     return {
-        "items": [_cve_row(r) for r in rows],
+        "items": items,
         "total": total,
         "page": page,
         "page_size": page_size,
@@ -315,8 +395,7 @@ async def list_cves_by_sector(
 
 @app.get("/api/risk-scores")
 async def risk_scores(session: AsyncSession = Depends(get_session)):
-    cves = await _load_cves(session)
-    return compute_risk_scores(cves)
+    return compute_risk_scores(await _load_cves_for_scoring(session))
 
 
 @app.get("/api/mitre-techniques")
@@ -380,7 +459,13 @@ def _seven_day_trend(cves: list[dict]) -> dict:
 
 @app.get("/api/stats")
 async def stats(session: AsyncSession = Depends(get_session)):
-    cves = await _load_cves(session)
+    cves = await _load_cves(session)          # each CVE once: totals, severity
+    # Per-sector counts follow memberships, so they agree with the score and
+    # with the CVE list's own sector filter.
+    sector_rows = await _load_cves_for_scoring(session)
+    # Unclassified means exactly what the sector filter means by it: no
+    # membership and no sector on the row itself.
+    claimed = {r["id"] for r in sector_rows if r["sector"] is not None}
     sev_counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0}
     sector_counts: dict = {}
     unscored = 0        # CVSS missing from every source — not counted as Low
@@ -394,16 +479,17 @@ async def stats(session: AsyncSession = Depends(get_session)):
         else:
             sev_counts[sev] = sev_counts.get(sev, 0) + 1
 
-        sector = c["sector"]
-        if sector is None:
+        if c["sector"] is None and c["id"] not in claimed:
             unclassified += 1
-        else:
-            sector_counts[sector] = sector_counts.get(sector, 0) + 1
 
         if c.get("kev"):
             kev_count += 1
         if c.get("epss") is not None:
             epss_count += 1
+
+    for row in sector_rows:
+        if row["sector"] is not None:
+            sector_counts[row["sector"]] = sector_counts.get(row["sector"], 0) + 1
 
     trend = _seven_day_trend(cves)
 
@@ -645,107 +731,30 @@ async def sync_status(session: AsyncSession = Depends(get_session)):
 # is reference data compiled from public reporting, not observed traffic, and
 # the map that draws it says so. `country_code` is what lights a country on
 # that map.
-THREAT_ACTORS = [
-    {
-        "name": "APT28",
-        "country_code": "RU",
-        "country": "Russia",
-        "severity": "critical",
-        "sectors": ["Energy", "Finance", "Telecom"],
-        "lat": 55.7558,
-        "lng": 37.6173,
-        "recent_cves": ["CVE-2023-23397", "CVE-2022-30190", "CVE-2021-26855"],
-        "description": "Russian GRU-affiliated group known for targeting NATO energy grids, financial institutions, and telecom infrastructure with spear-phishing and zero-day exploits.",
-    },
-    {
-        "name": "APT41",
-        "country_code": "CN",
-        "country": "China",
-        "severity": "critical",
-        "sectors": ["Finance", "Telecom", "Energy"],
-        "lat": 39.9042,
-        "lng": 116.4074,
-        "recent_cves": ["CVE-2022-47966", "CVE-2021-44228", "CVE-2023-34362"],
-        "description": "Chinese state-sponsored group conducting both espionage and financially motivated intrusions against financial institutions and critical infrastructure.",
-    },
-    {
-        "name": "APT33",
-        "country_code": "IR",
-        "country": "Iran",
-        "severity": "critical",
-        "sectors": ["Energy", "Finance"],
-        "lat": 35.6892,
-        "lng": 51.3890,
-        "recent_cves": ["CVE-2023-28829", "CVE-2022-34151", "CVE-2021-27104"],
-        "description": "Iranian threat actor (Elfin) targeting petrochemical, energy, and aviation sectors with destructive malware and spear-phishing campaigns.",
-    },
-    {
-        "name": "Lazarus Group",
-        "country_code": "KP",
-        "country": "North Korea",
-        "severity": "critical",
-        "sectors": ["Finance", "Telecom"],
-        "lat": 39.0392,
-        "lng": 125.7625,
-        "recent_cves": ["CVE-2022-22965", "CVE-2021-26855", "CVE-2023-38545"],
-        "description": "North Korean state-sponsored group responsible for large-scale cryptocurrency theft, SWIFT banking heists, and ransomware operations against financial institutions.",
-    },
-    {
-        "name": "Sandworm",
-        "country_code": "RU",
-        "country": "Russia",
-        "severity": "critical",
-        "sectors": ["Energy", "Water", "Telecom"],
-        "lat": 48.3794,
-        "lng": 31.1656,
-        "recent_cves": ["CVE-2024-22039", "CVE-2021-38406", "CVE-2022-3602"],
-        "description": "Russian GRU Unit 74455 responsible for NotPetya, Industroyer/CRASHOVERRIDE, and repeated attacks on Ukrainian energy and water infrastructure.",
-    },
-    {
-        "name": "Volt Typhoon",
-        "country_code": "CN",
-        "country": "China",
-        "severity": "critical",
-        "sectors": ["Energy", "Water", "Telecom"],
-        "lat": 31.2304,
-        "lng": 121.4737,
-        "recent_cves": ["CVE-2023-20198", "CVE-2024-3400", "CVE-2022-42475"],
-        "description": "Chinese state-sponsored actor pre-positioning in US critical infrastructure including energy grids, water systems, and telecom networks for potential disruptive attacks.",
-    },
-    {
-        "name": "Kimsuky",
-        "country_code": "KP",
-        "country": "North Korea",
-        "severity": "high",
-        "sectors": ["Energy", "Finance"],
-        "lat": 42.1348,
-        "lng": 129.7347,
-        "recent_cves": ["CVE-2023-23397", "CVE-2022-30190", "CVE-2021-40444"],
-        "description": "North Korean reconnaissance group targeting South Korean energy policy makers, nuclear research organizations, and financial sector think tanks.",
-    },
-    {
-        "name": "BlackEnergy Group",
-        "country_code": "RU",
-        "country": "Russia",
-        "severity": "high",
-        "sectors": ["Energy", "Water"],
-        "lat": 55.7558,
-        "lng": 37.6173,
-        "recent_cves": ["CVE-2023-44373", "CVE-2022-29953", "CVE-2021-22763"],
-        "description": "Russian threat cluster associated with BlackEnergy malware used in attacks on Ukrainian power distribution companies, causing widespread electricity outages.",
-    },
-]
-
-
 @app.get("/api/threat-actors")
-async def threat_actors():
-    return THREAT_ACTORS
+async def threat_actors(sector: str | None = None):
+    """Groups officially linked to a sector, each with its source.
+
+    Every country and sector link here is backed by a MITRE ATT&CK group entry
+    or a CISA advisory; see backend/actors.py, which also records the claims
+    that were withheld for lack of a source.
+    """
+    return actors_for_sector(_canonical_sector(sector) if sector else None)
+
+
+@app.get("/api/known-attacks")
+async def known_attacks(sector: str | None = None):
+    """Documented incidents per sector. History only — never part of a score."""
+    name = _canonical_sector(sector) if sector else None
+    if name:
+        return {"sector": name, "attacks": KNOWN_ATTACKS.get(name, [])}
+    return {"sector": None, "attacks": KNOWN_ATTACKS}
 
 
 @app.get("/api/summary")
 async def summary(session: AsyncSession = Depends(get_session)):
-    cves = await _load_cves(session)
-    risk = compute_risk_scores(cves)
+    cves = await _load_cves(session)          # each CVE once: totals and trend
+    risk = compute_risk_scores(await _load_cves_for_scoring(session))
 
     total_critical = sum(1 for c in cves if c.get("severity") == "CRITICAL")
     num_sectors = len(SECTOR_KEYWORDS)

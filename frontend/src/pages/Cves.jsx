@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { Fragment, useEffect, useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import CveTable from '../components/CveTable';
 import Pager from '../components/Pager';
@@ -299,7 +299,32 @@ function Detail({ cve, onExport }) {
         <span>{severityLabel(cve.severity)}</span>
 
         <span style={{ color: 'var(--mute)' }}>Sector</span>
-        <span>{cve.sector ?? 'Unclassified'}</span>
+        <span>
+          {cve.sectors?.length
+            ? cve.sectors.map(s => s.sector).join(', ')
+            : (cve.sector ?? 'Unclassified')}
+        </span>
+
+        {/* Why it is in that sector, and the advisory behind it when CISA said
+            so. Without this the sector is an assertion the reader cannot check. */}
+        {cve.sectors?.map(s => (
+          <Fragment key={s.sector}>
+            <span style={{ color: 'var(--mute)' }}>Why {s.sector}</span>
+            <span>
+              {s.source === 'cisa' ? (
+                <>
+                  CISA lists this sector in{' '}
+                  <a className="text-link" href={s.advisory_url}
+                     rel="noreferrer noopener">{s.advisory_id}</a>
+                </>
+              ) : s.source === 'cpe' ? (
+                <>Matched the vendor or product <code>{s.evidence}</code></>
+              ) : (
+                <>Matched the description term <code>{s.evidence}</code></>
+              )}
+            </span>
+          </Fragment>
+        ))}
 
         <span style={{ color: 'var(--mute)' }}>Published</span>
         <span>{longDate(cve.published)}</span>

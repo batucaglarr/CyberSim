@@ -2,7 +2,7 @@
  *
  * The one rule that matters: a missing value is said, not guessed. No CVSS is
  * an en dash, no EPSS estimate is "No estimate", no CVEs in a sector is
- * "No data" — never 0, which would read as a measurement.
+ * "No recent CVEs" — never 0, which would read as a measurement.
  */
 
 export const SECTORS = ['Energy', 'Telecom', 'Finance', 'Water'];
@@ -23,9 +23,9 @@ export function epss(value) {
   return `${Math.round(value * 100)}%`;
 }
 
-/** A risk score, or "No data" when the sector has no CVEs to score. */
+/** A risk score, or "No recent CVEs" when there is nothing to score. */
 export function score(value) {
-  return value === null || value === undefined ? 'No data' : value.toFixed(1);
+  return value === null || value === undefined ? 'No recent CVEs' : value.toFixed(1);
 }
 
 export function part(value) {

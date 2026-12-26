@@ -102,7 +102,16 @@ export default function Overview() {
                 onClick={() => pick(name)}
               >
                 <span>{name}</span>
-                <span>{fmtScore(risk.data?.[name]?.risk_score)}</span>
+                {/* "No recent CVEs" is a sentence, not a figure: at 46px it
+                    wraps over three lines and breaks the row. It drops to body
+                    size here and stays on one line. */}
+                {risk.data?.[name]?.risk_score == null ? (
+                  <span style={{ fontSize: 16, whiteSpace: 'nowrap', alignSelf: 'center' }}>
+                    No recent CVEs
+                  </span>
+                ) : (
+                  <span>{fmtScore(risk.data[name].risk_score)}</span>
+                )}
               </button>
             ))}
           </div>
@@ -315,7 +324,7 @@ function laneNote(lane, laneItems, risk) {
   if (lane === 'Unclassified') {
     return `${n} CVEs, not scored`;
   }
-  if (!n) return 'No CVEs';
+  if (!n) return 'No recent CVEs';
   const sectorRisk = risk?.[lane];
   if (sectorRisk && sectorRisk.cve_count) return `${sectorRisk.cve_count} CVEs`;
   return `${n} CVEs`;

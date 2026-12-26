@@ -216,7 +216,7 @@ export default function Reports() {
                           <td>
                             {scored
                               ? r.severity.charAt(0) + r.severity.slice(1).toLowerCase()
-                              : 'No data'}
+                              : 'No recent CVEs'}
                           </td>
                         </tr>
                       );

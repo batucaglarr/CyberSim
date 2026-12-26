@@ -97,8 +97,8 @@ export default function DotMap({ actors = [], sector }) {
         })}
       </svg>
       <p style={{ margin: '10px 0 0', color: 'var(--mute-dark)', fontSize: 14 }}>
-        Lit countries are the attributed origins of groups known to target this
-        sector. Reference data, not live traffic.
+        Groups known to target this sector. Lit countries are their attributed
+        origins. Reference data, not live traffic.
       </p>
     </div>
   );

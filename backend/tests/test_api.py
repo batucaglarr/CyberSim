@@ -316,3 +316,83 @@ class TestStats:
         trend = (await empty_client.get("/api/stats")).json()["trend"]
         assert len(trend) == 7
         assert all(day["count"] == 0 for day in trend)
+
+
+class TestMultiSectorMembership:
+    """A CVE named by a CISA advisory for two sectors belongs to both.
+
+    It must appear under each sector's list and score, and still count once in
+    the overall total.
+    """
+
+    @staticmethod
+    async def _membership(factory, cve_id, sector, source="cisa",
+                          advisory="ICSA-26-351-02"):
+        from backend.models import CveSector
+        async with factory() as s:
+            s.add(CveSector(
+                cve_id=cve_id, sector=sector, source=source, evidence=advisory,
+                advisory_id=advisory if source == "cisa" else None,
+                advisory_url=(
+                    "https://www.cisa.gov/news-events/ics-advisories/"
+                    + advisory.lower() if source == "cisa" else None),
+            ))
+            await s.commit()
+
+    @staticmethod
+    async def _any_cve(client):
+        r = await client.get("/api/cves?page_size=1")
+        return r.json()["items"][0]["id"]
+
+    @pytest.mark.asyncio
+    async def test_it_appears_under_both_sectors(self, client, seeded):
+        cve_id = await self._any_cve(client)
+        await self._membership(seeded, cve_id, "Energy")
+        await self._membership(seeded, cve_id, "Telecom")
+
+        for sector in ("Energy", "Telecom"):
+            r = await client.get(f"/api/cves?sector={sector}&page_size=500")
+            assert cve_id in [i["id"] for i in r.json()["items"]], sector
+
+    @pytest.mark.asyncio
+    async def test_it_counts_once_in_the_overall_total(self, client, seeded):
+        before = (await client.get("/api/stats")).json()["total"]
+        cve_id = await self._any_cve(client)
+        await self._membership(seeded, cve_id, "Energy")
+        await self._membership(seeded, cve_id, "Telecom")
+        after = (await client.get("/api/stats")).json()
+        assert after["total"] == before
+        # ...but it is counted under each sector it belongs to.
+        assert after["sector_counts"]["Energy"] >= 1
+        assert after["sector_counts"]["Telecom"] >= 1
+
+    @pytest.mark.asyncio
+    async def test_the_detail_panel_says_why_each_sector_applies(
+            self, client, seeded):
+        cve_id = await self._any_cve(client)
+        await self._membership(seeded, cve_id, "Energy")
+        r = await client.get(f"/api/cves?q={cve_id}&page_size=1")
+        found = r.json()["items"][0]["sectors"]
+        assert found[0]["sector"] == "Energy"
+        assert found[0]["source"] == "cisa"
+        assert found[0]["advisory_id"] == "ICSA-26-351-02"
+        assert found[0]["advisory_url"].endswith("icsa-26-351-02")
+
+    @pytest.mark.asyncio
+    async def test_a_keyword_membership_names_the_term_and_has_no_advisory(
+            self, client, seeded):
+        cve_id = await self._any_cve(client)
+        await self._membership(seeded, cve_id, "Energy",
+                               source="keyword", advisory="scada")
+        r = await client.get(f"/api/cves?q={cve_id}&page_size=1")
+        found = r.json()["items"][0]["sectors"][0]
+        assert found["source"] == "keyword" and found["evidence"] == "scada"
+        assert found["advisory_url"] is None
+
+    @pytest.mark.asyncio
+    async def test_without_memberships_the_stored_sector_still_filters(self, client):
+        """Before the first resolve run cve_sectors is empty; the filter must
+        fall back to the stored column rather than return nothing."""
+        r = await client.get("/api/cves?sector=Energy&page_size=500")
+        items = r.json()["items"]
+        assert items and all(i["sector"] == "Energy" for i in items)

@@ -20,19 +20,25 @@ import asyncio
 import time
 from datetime import date, datetime, timezone
 
+import httpx
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 from sqlalchemy import bindparam, func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .classification import compute_risk_scores, cve_risk_score
+from .cisa import Advisory, fetch_advisories, fetch_changes
+from .classification import (
+    VENDOR_SECTOR,
+    compute_risk_scores,
+    cve_risk_score,
+)
 from .config import settings
 from .db import SessionLocal
 from .enrich import fetch_epss, fetch_kev, kev_updates
 from .logging_config import get_logger
 from .mitre import fetch_mitre_techniques
-from .models import CVE, MitreTechnique, SectorScore, SyncLog
+from .models import CVE, CisaAdvisory, CveSector, MitreTechnique, SectorScore, SyncLog
 from .nvd import fetch_backfill, fetch_incremental
 
 log = get_logger("sync")
@@ -298,7 +304,181 @@ async def enrich_cves() -> dict:
     return {**result, "status": status}
 
 
-# ─── Job 3: compute_sector_scores ────────────────────────────────
+# ─── Job 3: CISA ICS advisories ───────────────────────────────────
+# Advisories older than this are not downloaded. CISA keeps everything back to
+# 2010; our CVEs live in a 90-day window, so two calendar years is already far
+# more history than any of them can match, and it keeps the first run bounded.
+CISA_YEARS = 2
+
+
+def _advisory_id_of(path: str) -> str:
+    return path.rsplit("/", 1)[-1].removesuffix(".json").upper()
+
+
+def _recent_paths(rows: list[tuple[str, datetime]], years: int = CISA_YEARS
+                  ) -> list[tuple[str, datetime]]:
+    """Keep advisories from the most recent `years` calendar years present."""
+    def year_of(path: str) -> str:
+        return path.split("/", 1)[0]
+    present = sorted({year_of(p) for p, _ in rows if year_of(p).isdigit()},
+                     reverse=True)[:years]
+    return [(p, t) for p, t in rows if year_of(p) in present]
+
+
+async def _upsert_advisories(session: AsyncSession, advisories: list[Advisory],
+                             changed_at: dict, now: datetime) -> None:
+    if not advisories:
+        return
+    records = [{
+        "advisory_id": a.advisory_id,
+        "title": a.title,
+        "release_date": a.release_date,
+        "url": a.url,
+        "sectors": list(a.sectors),
+        "raw_sectors": a.raw_sectors,
+        "cve_ids": list(a.cve_ids),
+        "source_changed_at": changed_at.get(a.advisory_id),
+        "fetched_at": now,
+    } for a in advisories]
+
+    for chunk in (records[i:i + 500] for i in range(0, len(records), 500)):
+        stmt = pg_insert(CisaAdvisory).values(chunk)
+        await session.execute(stmt.on_conflict_do_update(
+            index_elements=[CisaAdvisory.advisory_id],
+            set_={
+                "title": stmt.excluded.title,
+                "release_date": stmt.excluded.release_date,
+                "url": stmt.excluded.url,
+                "sectors": stmt.excluded.sectors,
+                "raw_sectors": stmt.excluded.raw_sectors,
+                "cve_ids": stmt.excluded.cve_ids,
+                "source_changed_at": stmt.excluded.source_changed_at,
+                "fetched_at": stmt.excluded.fetched_at,
+            },
+        ))
+
+
+async def sync_cisa_advisories() -> dict:
+    """Import CISA ICS advisories and the sectors they name.
+
+    Only advisories whose source file changed since we last fetched it are
+    downloaded. If CISA is unreachable the stored advisories are left exactly
+    as they are — the previous import stays in force rather than being wiped —
+    and the failure is logged without stopping the rest of the cycle.
+    """
+    started = time.perf_counter()
+    try:
+        async with httpx.AsyncClient(follow_redirects=True) as client:
+            rows = _recent_paths(await fetch_changes(client))
+
+            async with SessionLocal() as session:
+                known = {
+                    r[0]: r[1] for r in (await session.execute(
+                        select(CisaAdvisory.advisory_id,
+                               CisaAdvisory.source_changed_at))).all()
+                }
+
+            stale = [(p, t) for p, t in rows
+                     if known.get(_advisory_id_of(p)) is None
+                     or known[_advisory_id_of(p)] < t]
+            if not stale:
+                log.info("CISA advisories already current | %d stored", len(known))
+                return {"status": "success", "fetched": 0, "stored": len(known)}
+
+            advisories, failures = await fetch_advisories(
+                client, [p for p, _ in stale])
+    except Exception as exc:  # noqa: BLE001
+        log.error("CISA advisory import failed, keeping stored advisories: %s", exc)
+        return {"status": "failed", "error": str(exc)}
+
+    changed_at = {_advisory_id_of(p): t for p, t in stale}
+    now = datetime.now(timezone.utc)
+    try:
+        async with SessionLocal() as session:
+            await _upsert_advisories(session, advisories, changed_at, now)
+            total = await session.scalar(
+                select(func.count()).select_from(CisaAdvisory))
+            await session.commit()
+    except Exception as exc:  # noqa: BLE001
+        log.error("CISA advisories could not be stored: %s", exc)
+        return {"status": "failed", "error": str(exc)}
+
+    took = time.perf_counter() - started
+    log.info("CISA advisories done | %d fetched, %d unreadable, %d stored | %.1fs",
+             len(advisories), failures, total, took)
+    return {"status": "success", "fetched": len(advisories),
+            "failed": failures, "stored": total}
+
+
+# ─── Job 4: resolve every CVE's sectors ───────────────────────────
+async def resolve_sectors() -> dict:
+    """Rebuild cve_sectors from the three sources, in priority order.
+
+    CISA first, then the CPE vendor/product, then description keywords. A later
+    source is used only when the earlier one yields none of our four sectors —
+    so a CVE named in an advisory for Critical Manufacturing (a sector we do
+    not track) still falls through to CPE and keywords.
+
+    `cves.sector` is left untouched: the risk score and the existing responses
+    keep running on exactly the column they always used.
+    """
+    started = time.perf_counter()
+    async with SessionLocal() as session:
+        advisories = (await session.execute(
+            select(CisaAdvisory.advisory_id, CisaAdvisory.url,
+                   CisaAdvisory.sectors, CisaAdvisory.cve_ids))).all()
+        cves = (await session.execute(
+            select(CVE.cve_id, CVE.sector, CVE.matched_keyword))).all()
+
+        # CVE id -> {sector: (advisory_id, url)}. Exact ID match only; a CVE is
+        # never inferred from a vendor or product name.
+        from_cisa: dict[str, dict[str, tuple[str, str]]] = {}
+        for advisory_id, url, sectors, cve_ids in advisories:
+            if not sectors or not cve_ids:
+                continue
+            for cve_id in cve_ids:
+                bucket = from_cisa.setdefault(cve_id.upper(), {})
+                for sector in sectors:
+                    bucket.setdefault(sector, (advisory_id, url))
+
+        rows: list[dict] = []
+        counts = {"cisa": 0, "cpe": 0, "keyword": 0}
+        for cve_id, sector, token in cves:
+            hit = from_cisa.get(cve_id.upper())
+            if hit:
+                for s, (advisory_id, url) in sorted(hit.items()):
+                    rows.append({"cve_id": cve_id, "sector": s, "source": "cisa",
+                                 "evidence": advisory_id,
+                                 "advisory_id": advisory_id, "advisory_url": url})
+                    counts["cisa"] += 1
+                continue
+            if not sector:
+                continue
+            # classify() writes "vendor:term" for a CPE match and a bare vendor
+            # token for an unambiguous one; anything else is a keyword.
+            source = "cpe" if token and (":" in token or token in VENDOR_SECTOR) \
+                else "keyword"
+            rows.append({"cve_id": cve_id, "sector": sector, "source": source,
+                         "evidence": token, "advisory_id": None,
+                         "advisory_url": None})
+            counts[source] += 1
+
+        await session.execute(CveSector.__table__.delete())
+        for chunk in (rows[i:i + 1000] for i in range(0, len(rows), 1000)):
+            await session.execute(pg_insert(CveSector).values(chunk))
+        await session.commit()
+
+    took = time.perf_counter() - started
+    distinct = len({r["cve_id"] for r in rows})
+    log.info("sector resolution done | %d memberships over %d CVEs "
+             "(cisa %d, cpe %d, keyword %d) | %.1fs",
+             len(rows), distinct, counts["cisa"], counts["cpe"],
+             counts["keyword"], took)
+    return {"status": "success", "memberships": len(rows), "cves": distinct,
+            **counts}
+
+
+# ─── Job 5: compute_sector_scores ────────────────────────────────
 async def compute_sector_scores() -> dict:
     """Recompute per-CVE risk_score, then UPSERT today's sector_scores row for
     each of the 4 sectors."""
@@ -345,7 +525,29 @@ async def compute_sector_scores() -> dict:
                 )
 
             # 2. Sector-level composites → today's snapshot.
-            scores = compute_risk_scores(cves)
+            # A CVE can belong to more than one sector once CISA advisories are
+            # in play, so the composite is computed over sector *memberships*:
+            # the same CVE appears once under each sector it belongs to. The
+            # formula, the weights and the 90-day window are unchanged — only
+            # which CVEs are counted in a sector has improved. Overall totals
+            # elsewhere still count each CVE once.
+            memberships = (await session.execute(
+                select(CveSector.cve_id, CveSector.sector))).all()
+            if memberships:
+                by_id = {c["cve_id"]: c for c in cves}
+                scoring_rows = [
+                    {**by_id[cve_id], "sector": sector}
+                    for cve_id, sector in memberships if cve_id in by_id
+                ]
+                # Unclassified CVEs have no membership row; carry them through
+                # so the "no sector" bucket stays honest.
+                claimed = {cve_id for cve_id, _ in memberships}
+                scoring_rows += [c for c in cves if c["cve_id"] not in claimed]
+            else:
+                # Before resolve_sectors has ever run, fall back to the single
+                # column, so a fresh database still produces scores.
+                scoring_rows = cves
+            scores = compute_risk_scores(scoring_rows)
             today = date.today()
             snapshot_rows = [
                 {
@@ -445,6 +647,10 @@ async def run_cve_cycle(force_full: bool = False) -> None:
     # Enrichment runs over everything stored, not just what this sync returned,
     # and its failures are contained inside enrich_cves.
     await enrich_cves()
+    # CISA advisories are a classification source, so they are imported before
+    # sectors are resolved. Their failure is contained and never stops the run.
+    await sync_cisa_advisories()
+    await resolve_sectors()
     await compute_sector_scores()
 
 
@@ -495,6 +701,11 @@ async def bootstrap_initial_sync(scheduler: AsyncIOScheduler) -> None:
 
 # ─── CLI entry point ──────────────────────────────────────────────
 async def _cli_main(args: argparse.Namespace) -> None:
+    if args.cisa and not args.all:
+        await sync_cisa_advisories()
+        await resolve_sectors()
+        await compute_sector_scores()
+        return
     if args.enrich and not args.all:
         # Enrichment on its own, without touching NVD.
         await enrich_cves()
@@ -518,6 +729,10 @@ def main() -> None:
     parser.add_argument(
         "--enrich", action="store_true",
         help="Refresh CISA KEV flags and FIRST EPSS scores only (no NVD call).",
+    )
+    parser.add_argument(
+        "--cisa", action="store_true",
+        help="Import CISA ICS advisories and re-resolve sectors only.",
     )
     parser.add_argument(
         "--all", action="store_true",

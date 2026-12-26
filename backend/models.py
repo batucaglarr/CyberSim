@@ -9,6 +9,7 @@ from sqlalchemy import (
     Boolean,
     Date,
     DateTime,
+    ForeignKey,
     Index,
     Integer,
     Numeric,
@@ -108,3 +109,51 @@ class SyncLog(Base):
     cves_inserted: Mapped[int | None] = mapped_column(Integer)
     cves_updated: Mapped[int | None] = mapped_column(Integer)
     error_message: Mapped[str | None] = mapped_column(Text)
+
+
+class CisaAdvisory(Base):
+    """One CISA ICS advisory (CSAF), kept as the evidence behind a sector."""
+
+    __tablename__ = "cisa_advisories"
+
+    advisory_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    title: Mapped[str] = mapped_column(Text, nullable=False, server_default="")
+    release_date: Mapped[date | None] = mapped_column(Date)
+    url: Mapped[str] = mapped_column(Text, nullable=False, server_default="")
+    # Only our four sector names; CISA's other sectors are not stored here.
+    sectors: Mapped[list[str] | None] = mapped_column(ARRAY(Text))
+    # Verbatim CISA text, so any mapping decision stays auditable.
+    raw_sectors: Mapped[str | None] = mapped_column(Text)
+    cve_ids: Mapped[list[str] | None] = mapped_column(ARRAY(Text))
+    source_changed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    fetched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (Index("ix_cisa_advisories_release", release_date.desc()),)
+
+
+class CveSector(Base):
+    """A CVE's membership of one sector, with the rule and evidence behind it.
+
+    `cves.sector` remains the single sector the risk score is built on. This
+    table is the full picture: a CVE can sit in several sectors, and each row
+    records whether CISA, a CPE vendor or a description keyword put it there.
+    """
+
+    __tablename__ = "cve_sectors"
+
+    cve_id: Mapped[str] = mapped_column(
+        Text, ForeignKey("cves.cve_id", ondelete="CASCADE"), primary_key=True
+    )
+    sector: Mapped[str] = mapped_column(Text, primary_key=True)
+    source: Mapped[str] = mapped_column(Text, nullable=False)   # cisa|cpe|keyword
+    evidence: Mapped[str | None] = mapped_column(Text)
+    advisory_id: Mapped[str | None] = mapped_column(Text)
+    advisory_url: Mapped[str | None] = mapped_column(Text)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+    __table_args__ = (
+        Index("ix_cve_sectors_sector", "sector"),
+        Index("ix_cve_sectors_source", "source"),
+    )

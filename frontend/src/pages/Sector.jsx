@@ -28,7 +28,8 @@ export default function Sector() {
   const sector = SECTORS.find(s => s.toLowerCase() === (slug || '').toLowerCase());
 
   const risk = useEndpoint('/api/risk-scores');
-  const actors = useEndpoint('/api/threat-actors');
+  const actors = useEndpoint(`/api/threat-actors?sector=${encodeURIComponent(sector)}`);
+  const attacks = useEndpoint(`/api/known-attacks?sector=${encodeURIComponent(sector)}`);
   const timeline = useEndpoint('/api/timeline?days=90');
   const list = useEndpoint(
     sector
@@ -90,7 +91,7 @@ export default function Sector() {
                 <span style={{ display: 'block', fontSize: 18 }}>
                   {r && r.risk_score !== null
                     ? `${r.risk_score.toFixed(1)} from ${r.cve_count} CVEs`
-                    : 'No data'}
+                    : 'No recent CVEs'}
                 </span>
               </button>
             );
@@ -214,7 +215,12 @@ export default function Sector() {
                     gap: 16,
                   }}
                 >
-                  <span style={{ fontWeight: 600 }}>{g.name}</span>
+                  <span style={{ fontWeight: 600 }}>
+                    {g.source ? (
+                      <a className="text-link" href={g.source.url}
+                         rel="noreferrer noopener">{g.name}</a>
+                    ) : g.name}
+                  </span>
                   <span style={{ color: 'var(--mute)' }}>{g.country}</span>
                 </div>
               ))
@@ -225,6 +231,8 @@ export default function Sector() {
             )}
           </div>
 
+          <KnownAttacks data={attacks.data} failed={attacks.offline} />
+
           <Link className="text-link" to="/techniques">
             See attack techniques
           </Link>
@@ -233,6 +241,60 @@ export default function Sector() {
     </>
   );
 }
+
+/**
+ * Attacks on this sector that an official source has documented.
+ *
+ * This is history, and it is deliberately kept away from the score: the score
+ * reads recent vulnerabilities, and nothing here feeds into it. Every entry
+ * carries the advisory it came from so a reader can check it.
+ */
+function KnownAttacks({ data, failed }) {
+  const items = data?.attacks ?? [];
+  return (
+    <div>
+      <h2 className="section-title" style={{ marginBottom: 6 }}>
+        Known attacks
+      </h2>
+      <p style={{ margin: '0 0 4px', color: 'var(--mute)' }}>
+        Documented incidents. Not part of the score.
+      </p>
+      {!data ? (
+        <p style={{ margin: '11px 0 0' }}>
+          {failed ? 'Could not load known attacks.' : 'Loading known attacks…'}
+        </p>
+      ) : items.length === 0 ? (
+        <p style={{ margin: '11px 0 0' }}>
+          No officially documented attack on this sector is on record here.
+        </p>
+      ) : (
+        items.map(a => (
+          <div
+            key={`${a.date}-${a.group}`}
+            style={{ borderTop: '1px solid var(--rule)', padding: '11px 0' }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', gap: 16 }}>
+              <span style={{ fontWeight: 600 }}>{a.group}</span>
+              <span style={{ color: 'var(--mute)' }}>{a.date}</span>
+            </div>
+            <p style={{ margin: '4px 0 0' }}>{a.what}</p>
+            <div style={{ marginTop: 4, display: 'flex', gap: 16, flexWrap: 'wrap' }}>
+              {a.cve && (
+                <a className="text-link"
+                   href={`https://nvd.nist.gov/vuln/detail/${a.cve}`}
+                   rel="noreferrer noopener">{a.cve}</a>
+              )}
+              <a className="text-link" href={a.source.url} rel="noreferrer noopener">
+                {a.source.label}
+              </a>
+            </div>
+          </div>
+        ))
+      )}
+    </div>
+  );
+}
+
 
 /** Same breakdown, laid out as rows to fit the narrower column. The heading
  *  here asks how rather than why, so ScoreBreakdown's own title is suppressed
