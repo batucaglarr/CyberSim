@@ -145,11 +145,25 @@ async def stats(session: AsyncSession = Depends(get_session)):
     cves = await _load_cves(session)
     sev_counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0}
     sector_counts: dict = {}
+    unscored = 0        # CVSS missing from every source — not counted as Low
+    unclassified = 0    # matched no sector keyword — not defaulted into Energy
     for c in cves:
-        sev_counts[c["severity"]] = sev_counts.get(c["severity"], 0) + 1
-        sector_counts[c["sector"]] = sector_counts.get(c["sector"], 0) + 1
+        sev = c["severity"]
+        if sev == "UNSCORED" or c["cvss"] is None:
+            unscored += 1
+        else:
+            sev_counts[sev] = sev_counts.get(sev, 0) + 1
+
+        sector = c["sector"]
+        if sector is None:
+            unclassified += 1
+        else:
+            sector_counts[sector] = sector_counts.get(sector, 0) + 1
 
     trend = _seven_day_trend(cves)
+
+    scored_total = len(cves) - unscored
+    scored_sum = sum(c["cvss"] for c in cves if c["cvss"] is not None and c["severity"] != "UNSCORED")
 
     return {
         "total": len(cves),
@@ -157,6 +171,10 @@ async def stats(session: AsyncSession = Depends(get_session)):
         "high": sev_counts["HIGH"],
         "medium": sev_counts["MEDIUM"],
         "low": sev_counts["LOW"],
+        "unscored": unscored,
+        "unclassified": unclassified,
+        "scored_total": scored_total,
+        "avg_cvss": round(scored_sum / scored_total, 2) if scored_total else 0.0,
         "sector_counts": sector_counts,
         "trend": [{"date": d, "count": v} for d, v in trend.items()],
         "last_updated": datetime.now(timezone.utc).isoformat(),

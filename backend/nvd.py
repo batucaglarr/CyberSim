@@ -17,9 +17,8 @@ from datetime import datetime, timedelta, timezone
 import httpx
 
 from .classification import (
+    classify,
     cvss_score,
-    detect_matched_keyword,
-    detect_sector,
     severity_label,
 )
 from .config import settings
@@ -110,15 +109,18 @@ def build_record(item: dict) -> dict:
     cve_id = cve.get("id", "UNKNOWN")
     descs = cve.get("descriptions", [])
     desc = next((d["value"] for d in descs if d.get("lang") == "en"), "")
-    score = cvss_score(item)
-    sector = detect_sector(desc)
+    # Metrics live under the inner "cve" object (item["cve"]["metrics"]), not at
+    # the item root — passing the whole item here was the original reason every
+    # score came back empty.
+    score = cvss_score(cve)
+    sector, matched_keyword = classify(desc)
     return {
         "cve_id": cve_id,
         "description": desc[:300],
         "cvss_score": score,
         "severity": severity_label(score),
         "sector": sector,
-        "matched_keyword": detect_matched_keyword(desc),
+        "matched_keyword": matched_keyword,
         "published_at": _parse_dt(cve.get("published")),
         "last_modified": _parse_dt(cve.get("lastModified")),
     }

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
+import worldGeo from '../assets/world.geo.json';
 
 const SEV_COLOR    = { critical: '#cc4444', high: '#ff8800', medium: '#ccaa00', low: '#00cc66' };
 const SECTOR_COLOR = { Energy: '#ff8800', Finance: '#cc4444', Water: '#00aacc', Telecom: '#ccaa00' };
@@ -154,7 +155,20 @@ export default function PanelE() {
       minZoom: 1, maxZoom: 6,
     });
 
-    L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', { maxZoom: 10 }).addTo(map);
+    // Self-contained vector basemap: a bundled simplified world-countries
+    // GeoJSON styled to match the dashboard — dark fill, thin muted borders, no
+    // labels. No external tiles, no API key, no rate limit. interactive:false so
+    // country polygons never steal clicks/hover from the threat markers above.
+    L.geoJSON(worldGeo, {
+      interactive: false,
+      style: {
+        fillColor: '#161b22',
+        fillOpacity: 1,
+        color: '#2a303b',
+        weight: 0.6,
+        opacity: 1,
+      },
+    }).addTo(map);
 
     // Target region markers
     TARGET_REGIONS.forEach(r => {
@@ -258,6 +272,7 @@ export default function PanelE() {
   return (
     <div className="panel" style={{ padding: 0, display: 'flex', flexDirection: 'column' }}>
       <style>{`
+        .leaflet-container{background:#0b0e14!important;}
         .leaflet-popup-content-wrapper{background:#1c1c1c!important;border:1px solid #2a2a2a!important;border-radius:0!important;box-shadow:none!important;padding:0!important;}
         .leaflet-popup-tip{background:#1c1c1c!important;}
         .leaflet-popup-content{margin:8px!important;}

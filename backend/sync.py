@@ -21,7 +21,7 @@ from datetime import date, datetime, timezone
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
-from sqlalchemy import bindparam, func, select, update
+from sqlalchemy import bindparam, func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -60,9 +60,13 @@ async def _last_successful_sync(session: AsyncSession) -> datetime | None:
 
 
 # ─── Job 1: sync_cves ─────────────────────────────────────────────
-async def sync_cves() -> dict:
+async def sync_cves(force_full: bool = False) -> dict:
     """Fetch CVEs from NVD (incremental, or full backfill on first run) and
-    UPSERT them into the cves table. Always writes one sync_log row."""
+    UPSERT them into the cves table. Always writes one sync_log row.
+
+    When force_full is True, re-fetch the entire BACKFILL_DAYS window regardless
+    of existing data and update every row that comes back — used to repopulate
+    after a parsing/classification fix (e.g. re-scoring CVSS)."""
     started = datetime.now(timezone.utc)
     t0 = time.perf_counter()
     fetched = inserted = updated = 0
@@ -74,7 +78,10 @@ async def sync_cves() -> dict:
             existing_count = await _count_cves(session)
             last_sync = await _last_successful_sync(session)
 
-            if existing_count == 0 or last_sync is None:
+            if force_full:
+                log.info("force-full requested — re-fetching %d-day window", BACKFILL_DAYS)
+                records = await fetch_backfill(BACKFILL_DAYS)
+            elif existing_count == 0 or last_sync is None:
                 log.info("cves table empty — running %d-day backfill", BACKFILL_DAYS)
                 records = await fetch_backfill(BACKFILL_DAYS)
             else:
@@ -194,8 +201,10 @@ async def compute_sector_scores() -> dict:
             cves = [
                 {
                     "cve_id": r.cve_id,
-                    "cvss": float(r.cvss_score or 0),
-                    "sector": r.sector or "Energy",
+                    # None stays None — unscored CVEs must not be treated as 0,
+                    # and unclassified CVEs must not be defaulted into Energy.
+                    "cvss": float(r.cvss_score) if r.cvss_score is not None else None,
+                    "sector": r.sector,
                     "severity": r.severity,
                 }
                 for r in rows
@@ -203,9 +212,12 @@ async def compute_sector_scores() -> dict:
 
             # 1. Recompute each CVE's risk_score.
             if cves:
+                # Core-level UPDATE against the table (not the ORM entity) so the
+                # keyed-WHERE executemany isn't reinterpreted as an ORM bulk-by-PK
+                # update, which would require the PK inside .values().
                 upd = (
-                    update(CVE)
-                    .where(CVE.cve_id == bindparam("b_id"))
+                    CVE.__table__.update()
+                    .where(CVE.__table__.c.cve_id == bindparam("b_id"))
                     .values(risk_score=bindparam("b_risk"), updated_at=func.now())
                 )
                 await session.execute(
@@ -295,8 +307,8 @@ async def sync_mitre() -> dict:
 
 
 # ─── Combined cycle (CVEs then scores, in that order) ─────────────
-async def run_cve_cycle() -> None:
-    await sync_cves()
+async def run_cve_cycle(force_full: bool = False) -> None:
+    await sync_cves(force_full=force_full)
     await compute_sector_scores()
 
 
@@ -348,7 +360,7 @@ async def bootstrap_initial_sync(scheduler: AsyncIOScheduler) -> None:
 # ─── CLI entry point ──────────────────────────────────────────────
 async def _cli_main(args: argparse.Namespace) -> None:
     if args.all or not args.mitre:
-        await run_cve_cycle()
+        await run_cve_cycle(force_full=args.force_full)
     if args.all or args.mitre:
         await sync_mitre()
 
@@ -365,6 +377,11 @@ def main() -> None:
     parser.add_argument(
         "--all", action="store_true",
         help="Run everything: CVE sync, sector scores, and MITRE.",
+    )
+    parser.add_argument(
+        "--force-full", action="store_true",
+        help="Re-fetch the whole 90-day window and update existing rows "
+             "(repopulate after a parser/classification fix).",
     )
     args = parser.parse_args()
     asyncio.run(_cli_main(args))

@@ -23,6 +23,8 @@ export default function PanelA({ stats, loading }) {
   const low = stats?.low ?? 0;
 
   const sectors = stats?.sector_counts ?? {};
+  const unscored = stats?.unscored ?? 0;
+  const unclassified = stats?.unclassified ?? 0;
 
   const threatLevel =
     crit > 5 ? { label: 'CRITICAL', color: '#cc4444' } :
@@ -75,6 +77,13 @@ export default function PanelA({ stats, loading }) {
         </div>
       </div>
 
+      {/* Unscored — excluded from the severity breakdown above, shown honestly */}
+      {unscored > 0 && (
+        <div style={{ fontSize: 9, color: '#555', marginTop: -2 }}>
+          {unscored} unscored (no CVSS from any source) — excluded from counts
+        </div>
+      )}
+
       {/* Sector breakdown */}
       <div style={{ borderTop: '1px solid #2a2a2a', paddingTop: 6, marginTop: 4 }}>
         <div style={{ fontSize: 9, color: '#444', marginBottom: 4, letterSpacing: '0.1em' }}>SECTORS</div>
@@ -90,6 +99,18 @@ export default function PanelA({ stats, loading }) {
             <div className="sector-count">{count}</div>
           </div>
         ))}
+        {unclassified > 0 && (
+          <div className="sector-row" style={{ opacity: 0.6 }}>
+            <div className="sector-label" style={{ color: '#555' }}>Unclassified</div>
+            <div className="sector-bar-wrap">
+              <div className="sector-bar-fill" style={{
+                width: `${total ? Math.round((unclassified / total) * 100) : 0}%`,
+                background: '#444',
+              }} />
+            </div>
+            <div className="sector-count">{unclassified}</div>
+          </div>
+        )}
       </div>
     </div>
   );
