@@ -1,0 +1,11 @@
+[build]
+builder = "nixpacks"
+
+[deploy]
+# Migrations run on boot, before the API process starts. Because `alembic` and
+# `uvicorn` are separate processes, the APScheduler worker (which only starts
+# inside backend.main's lifespan) does not run during the migration step.
+startCommand = "alembic upgrade head && uvicorn backend.main:app --host 0.0.0.0 --port $PORT"
+healthcheckPath = "/api/health"
+healthcheckTimeout = 300
+restartPolicyType = "on_failure"

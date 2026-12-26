@@ -1,0 +1,3 @@
+# Railway's Nixpacks builder looks at the repo root. The real dependency list
+# lives in backend/requirements.txt; this just forwards to it.
+-r backend/requirements.txt

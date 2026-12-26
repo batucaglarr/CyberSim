@@ -1,0 +1,191 @@
+"""NVD REST API v2 client.
+
+Responsibilities:
+  * send the NVD API key in the case-sensitive "apiKey" header
+  * paginate with startIndex / resultsPerPage (2000 max)
+  * retry every HTTP call with exponential backoff (3 attempts)
+  * chunk date ranges so they stay inside NVD's 120-day cap
+
+The keyword list and sector classification live in classification.py and are
+reused unchanged.
+"""
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timedelta, timezone
+
+import httpx
+
+from .classification import (
+    cvss_score,
+    detect_matched_keyword,
+    detect_sector,
+    severity_label,
+)
+from .config import settings
+from .logging_config import get_logger
+
+log = get_logger("nvd")
+
+NVD_BASE = "https://services.nvd.nist.gov/rest/json/cves/2.0"
+RESULTS_PER_PAGE = 2000          # NVD maximum
+MAX_WINDOW_DAYS = 120            # NVD date-range cap
+RETRY_ATTEMPTS = 3
+NVD_DATE_FMT = "%Y-%m-%dT%H:%M:%S.000"
+# Polite pause between requests. NVD throttles hard without a key and to
+# ~50 requests / 30s with one.
+INTER_REQUEST_DELAY = 0.6 if settings.nvd_api_key else 6.0
+
+
+def _fmt(dt: datetime) -> str:
+    return dt.strftime(NVD_DATE_FMT)
+
+
+def chunk_ranges(
+    start: datetime, end: datetime, max_days: int = MAX_WINDOW_DAYS
+) -> list[tuple[datetime, datetime]]:
+    """Split [start, end] into consecutive windows no longer than max_days."""
+    chunks: list[tuple[datetime, datetime]] = []
+    cursor = start
+    step = timedelta(days=max_days)
+    while cursor < end:
+        window_end = min(cursor + step, end)
+        chunks.append((cursor, window_end))
+        cursor = window_end
+    if not chunks:
+        chunks.append((start, end))
+    return chunks
+
+
+def _headers() -> dict:
+    # Header name is case sensitive per NVD docs.
+    return {"apiKey": settings.nvd_api_key} if settings.nvd_api_key else {}
+
+
+async def _get(client: httpx.AsyncClient, params: dict) -> dict:
+    """GET one page with exponential-backoff retry (3 attempts)."""
+    last_exc: Exception | None = None
+    for attempt in range(RETRY_ATTEMPTS):
+        try:
+            r = await client.get(
+                NVD_BASE, params=params, headers=_headers(), timeout=30
+            )
+            r.raise_for_status()
+            return r.json()
+        except Exception as exc:  # noqa: BLE001 - we retry everything
+            last_exc = exc
+            if attempt < RETRY_ATTEMPTS - 1:
+                backoff = 2 ** attempt  # 1s, 2s
+                log.warning(
+                    "NVD request failed (attempt %d/%d): %s — retrying in %ds",
+                    attempt + 1, RETRY_ATTEMPTS, exc, backoff,
+                )
+                await asyncio.sleep(backoff)
+    assert last_exc is not None
+    raise last_exc
+
+
+async def _paginate(client: httpx.AsyncClient, base_params: dict) -> list[dict]:
+    """Fetch every page for a given query, returning raw vulnerability items."""
+    items: list[dict] = []
+    start_index = 0
+    while True:
+        params = dict(base_params)
+        params["startIndex"] = start_index
+        params["resultsPerPage"] = RESULTS_PER_PAGE
+        data = await _get(client, params)
+        vulns = data.get("vulnerabilities", [])
+        items.extend(vulns)
+        total = data.get("totalResults", 0)
+        start_index += len(vulns)
+        if start_index >= total or not vulns:
+            break
+        await asyncio.sleep(INTER_REQUEST_DELAY)
+    return items
+
+
+def build_record(item: dict) -> dict:
+    """Map one raw NVD vulnerability item to our normalized CVE record."""
+    cve = item.get("cve", {})
+    cve_id = cve.get("id", "UNKNOWN")
+    descs = cve.get("descriptions", [])
+    desc = next((d["value"] for d in descs if d.get("lang") == "en"), "")
+    score = cvss_score(item)
+    sector = detect_sector(desc)
+    return {
+        "cve_id": cve_id,
+        "description": desc[:300],
+        "cvss_score": score,
+        "severity": severity_label(score),
+        "sector": sector,
+        "matched_keyword": detect_matched_keyword(desc),
+        "published_at": _parse_dt(cve.get("published")),
+        "last_modified": _parse_dt(cve.get("lastModified")),
+    }
+
+
+def _parse_dt(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except ValueError:
+        return None
+
+
+async def _collect(client: httpx.AsyncClient, date_param_pair: dict) -> dict[str, dict]:
+    """Run every keyword query for a single date window; dedupe by CVE id."""
+    from .classification import NVD_KEYWORDS
+
+    records: dict[str, dict] = {}
+    for kw in NVD_KEYWORDS:
+        params = {"keywordSearch": kw, **date_param_pair}
+        try:
+            items = await _paginate(client, params)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("keyword '%s' failed after retries: %s", kw, exc)
+            continue
+        for item in items:
+            rec = build_record(item)
+            records[rec["cve_id"]] = rec
+        await asyncio.sleep(INTER_REQUEST_DELAY)
+    return records
+
+
+async def fetch_backfill(days: int = 90) -> list[dict]:
+    """Full backfill: CVEs published in the last `days` days (chunked)."""
+    now = datetime.now(timezone.utc)
+    start = now - timedelta(days=days)
+    all_records: dict[str, dict] = {}
+    async with httpx.AsyncClient() as client:
+        for win_start, win_end in chunk_ranges(start, now):
+            log.info("backfill window %s → %s", _fmt(win_start), _fmt(win_end))
+            window = await _collect(
+                client,
+                {"pubStartDate": _fmt(win_start), "pubEndDate": _fmt(win_end)},
+            )
+            all_records.update(window)
+    return list(all_records.values())
+
+
+async def fetch_incremental(since: datetime) -> list[dict]:
+    """Incremental: CVEs modified since `since` (chunked at 120 days)."""
+    now = datetime.now(timezone.utc)
+    if since.tzinfo is None:
+        since = since.replace(tzinfo=timezone.utc)
+    all_records: dict[str, dict] = {}
+    async with httpx.AsyncClient() as client:
+        for win_start, win_end in chunk_ranges(since, now):
+            log.info("incremental window %s → %s", _fmt(win_start), _fmt(win_end))
+            window = await _collect(
+                client,
+                {
+                    "lastModStartDate": _fmt(win_start),
+                    "lastModEndDate": _fmt(win_end),
+                },
+            )
+            all_records.update(window)
+    return list(all_records.values())

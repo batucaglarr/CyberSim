@@ -1,0 +1,374 @@
+"""Background sync worker.
+
+Jobs
+----
+1. sync_cves           — every SYNC_INTERVAL_HOURS hours
+2. compute_sector_scores — right after sync_cves, same cadence
+3. sync_mitre          — weekly
+
+The scheduler (APScheduler AsyncIOScheduler) is created here and started from
+the FastAPI lifespan handler. A failing sync is logged, records a sync_log row,
+and returns cleanly — it must never crash the app.
+
+Also runnable as a CLI:  python -m backend.sync [--mitre] [--all]
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import time
+from datetime import date, datetime, timezone
+
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.triggers.interval import IntervalTrigger
+from sqlalchemy import bindparam, func, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from .classification import compute_risk_scores, cve_risk_score
+from .config import settings
+from .db import SessionLocal
+from .logging_config import get_logger
+from .mitre import fetch_mitre_techniques
+from .models import CVE, MitreTechnique, SectorScore, SyncLog
+from .nvd import fetch_backfill, fetch_incremental
+
+log = get_logger("sync")
+
+BACKFILL_DAYS = 90
+
+
+# ─── small DB helpers ─────────────────────────────────────────────
+async def _count_cves(session: AsyncSession) -> int:
+    return (await session.execute(select(func.count()).select_from(CVE))).scalar_one()
+
+
+async def _count_mitre(session: AsyncSession) -> int:
+    return (
+        await session.execute(select(func.count()).select_from(MitreTechnique))
+    ).scalar_one()
+
+
+async def _last_successful_sync(session: AsyncSession) -> datetime | None:
+    stmt = (
+        select(SyncLog.finished_at)
+        .where(SyncLog.status == "success")
+        .order_by(SyncLog.finished_at.desc())
+        .limit(1)
+    )
+    return (await session.execute(stmt)).scalar_one_or_none()
+
+
+# ─── Job 1: sync_cves ─────────────────────────────────────────────
+async def sync_cves() -> dict:
+    """Fetch CVEs from NVD (incremental, or full backfill on first run) and
+    UPSERT them into the cves table. Always writes one sync_log row."""
+    started = datetime.now(timezone.utc)
+    t0 = time.perf_counter()
+    fetched = inserted = updated = 0
+    status = "success"
+    error_message: str | None = None
+
+    try:
+        async with SessionLocal() as session:
+            existing_count = await _count_cves(session)
+            last_sync = await _last_successful_sync(session)
+
+            if existing_count == 0 or last_sync is None:
+                log.info("cves table empty — running %d-day backfill", BACKFILL_DAYS)
+                records = await fetch_backfill(BACKFILL_DAYS)
+            else:
+                log.info("incremental sync of CVEs modified since %s", last_sync.isoformat())
+                records = await fetch_incremental(last_sync)
+
+            fetched = len(records)
+
+            if records:
+                # Determine insert vs update by checking which ids already exist.
+                incoming_ids = [r["cve_id"] for r in records]
+                existing_ids = set(
+                    (
+                        await session.execute(
+                            select(CVE.cve_id).where(CVE.cve_id.in_(incoming_ids))
+                        )
+                    ).scalars()
+                )
+                inserted = sum(1 for i in incoming_ids if i not in existing_ids)
+                updated = len(incoming_ids) - inserted
+
+                await _upsert_cves(session, records)
+                await session.commit()
+
+            log.info(
+                "sync_cves done | fetched=%d inserted=%d updated=%d | %.1fs",
+                fetched, inserted, updated, time.perf_counter() - t0,
+            )
+    except Exception as exc:  # noqa: BLE001 — never crash the app
+        status = "failed"
+        error_message = f"{type(exc).__name__}: {exc}"
+        log.exception("sync_cves failed: %s", exc)
+
+    await _write_sync_log(
+        started, status, fetched, inserted, updated, error_message
+    )
+    return {
+        "status": status,
+        "fetched": fetched,
+        "inserted": inserted,
+        "updated": updated,
+    }
+
+
+async def _upsert_cves(session: AsyncSession, records: list[dict]) -> None:
+    rows = [
+        {
+            "cve_id": r["cve_id"],
+            "description": r["description"] or "",
+            "cvss_score": r["cvss_score"],
+            "severity": r["severity"],
+            "sector": r["sector"],
+            "risk_score": cve_risk_score(r["cvss_score"], r["sector"]),
+            "published_at": r["published_at"],
+            "last_modified": r["last_modified"],
+            "matched_keyword": r["matched_keyword"],
+        }
+        for r in records
+    ]
+    stmt = pg_insert(CVE).values(rows)
+    stmt = stmt.on_conflict_do_update(
+        index_elements=[CVE.cve_id],
+        set_={
+            "description": stmt.excluded.description,
+            "cvss_score": stmt.excluded.cvss_score,
+            "severity": stmt.excluded.severity,
+            "sector": stmt.excluded.sector,
+            "risk_score": stmt.excluded.risk_score,
+            "published_at": stmt.excluded.published_at,
+            "last_modified": stmt.excluded.last_modified,
+            "matched_keyword": stmt.excluded.matched_keyword,
+            "updated_at": func.now(),
+        },
+    )
+    await session.execute(stmt)
+
+
+async def _write_sync_log(
+    started: datetime,
+    status: str,
+    fetched: int,
+    inserted: int,
+    updated: int,
+    error_message: str | None,
+) -> None:
+    try:
+        async with SessionLocal() as session:
+            session.add(
+                SyncLog(
+                    started_at=started,
+                    finished_at=datetime.now(timezone.utc),
+                    status=status,
+                    cves_fetched=fetched,
+                    cves_inserted=inserted,
+                    cves_updated=updated,
+                    error_message=error_message,
+                )
+            )
+            await session.commit()
+    except Exception as exc:  # noqa: BLE001
+        log.error("could not write sync_log row: %s", exc)
+
+
+# ─── Job 2: compute_sector_scores ────────────────────────────────
+async def compute_sector_scores() -> dict:
+    """Recompute per-CVE risk_score, then UPSERT today's sector_scores row for
+    each of the 4 sectors."""
+    t0 = time.perf_counter()
+    try:
+        async with SessionLocal() as session:
+            rows = (
+                await session.execute(
+                    select(CVE.cve_id, CVE.cvss_score, CVE.sector, CVE.severity)
+                )
+            ).all()
+
+            cves = [
+                {
+                    "cve_id": r.cve_id,
+                    "cvss": float(r.cvss_score or 0),
+                    "sector": r.sector or "Energy",
+                    "severity": r.severity,
+                }
+                for r in rows
+            ]
+
+            # 1. Recompute each CVE's risk_score.
+            if cves:
+                upd = (
+                    update(CVE)
+                    .where(CVE.cve_id == bindparam("b_id"))
+                    .values(risk_score=bindparam("b_risk"), updated_at=func.now())
+                )
+                await session.execute(
+                    upd,
+                    [
+                        {
+                            "b_id": c["cve_id"],
+                            "b_risk": cve_risk_score(c["cvss"], c["sector"]),
+                        }
+                        for c in cves
+                    ],
+                )
+
+            # 2. Sector-level composites → today's snapshot.
+            scores = compute_risk_scores(cves)
+            today = date.today()
+            snapshot_rows = [
+                {
+                    "snapshot_date": today,
+                    "sector": sector,
+                    "risk_score": d["risk_score"],
+                    "cve_count": d["cve_count"],
+                    "critical_count": d["critical_count"],
+                    "avg_cvss": round(d["avg_cvss"], 1),
+                }
+                for sector, d in scores.items()
+            ]
+            stmt = pg_insert(SectorScore).values(snapshot_rows)
+            stmt = stmt.on_conflict_do_update(
+                index_elements=[SectorScore.snapshot_date, SectorScore.sector],
+                set_={
+                    "risk_score": stmt.excluded.risk_score,
+                    "cve_count": stmt.excluded.cve_count,
+                    "critical_count": stmt.excluded.critical_count,
+                    "avg_cvss": stmt.excluded.avg_cvss,
+                },
+            )
+            await session.execute(stmt)
+            await session.commit()
+
+            log.info(
+                "compute_sector_scores done | %d CVEs, %d sectors | %.1fs",
+                len(cves), len(snapshot_rows), time.perf_counter() - t0,
+            )
+            return {"status": "success", "cves": len(cves)}
+    except Exception as exc:  # noqa: BLE001
+        log.exception("compute_sector_scores failed: %s", exc)
+        return {"status": "failed", "error": str(exc)}
+
+
+# ─── Job 3: sync_mitre ────────────────────────────────────────────
+async def sync_mitre() -> dict:
+    """Reload MITRE ATT&CK ICS techniques into mitre_techniques."""
+    t0 = time.perf_counter()
+    try:
+        records = await fetch_mitre_techniques()
+        if not records:
+            log.warning("sync_mitre fetched 0 techniques — skipping write")
+            return {"status": "partial", "count": 0}
+
+        now = datetime.now(timezone.utc)
+        rows = [{**r, "updated_at": now} for r in records]
+
+        async with SessionLocal() as session:
+            stmt = pg_insert(MitreTechnique).values(rows)
+            stmt = stmt.on_conflict_do_update(
+                index_elements=[MitreTechnique.technique_id],
+                set_={
+                    "name": stmt.excluded.name,
+                    "tactic": stmt.excluded.tactic,
+                    "description": stmt.excluded.description,
+                    "sectors": stmt.excluded.sectors,
+                    "updated_at": stmt.excluded.updated_at,
+                },
+            )
+            await session.execute(stmt)
+            await session.commit()
+
+        log.info(
+            "sync_mitre done | %d techniques | %.1fs",
+            len(rows), time.perf_counter() - t0,
+        )
+        return {"status": "success", "count": len(rows)}
+    except Exception as exc:  # noqa: BLE001
+        log.exception("sync_mitre failed: %s", exc)
+        return {"status": "failed", "error": str(exc)}
+
+
+# ─── Combined cycle (CVEs then scores, in that order) ─────────────
+async def run_cve_cycle() -> None:
+    await sync_cves()
+    await compute_sector_scores()
+
+
+# ─── Scheduler ────────────────────────────────────────────────────
+def build_scheduler() -> AsyncIOScheduler:
+    scheduler = AsyncIOScheduler(timezone="UTC")
+    interval_hours = settings.sync_interval_hours
+
+    scheduler.add_job(
+        run_cve_cycle,
+        trigger=IntervalTrigger(hours=interval_hours),
+        id="cve_cycle",
+        name="sync_cves + compute_sector_scores",
+        max_instances=1,
+        coalesce=True,
+        replace_existing=True,
+    )
+    scheduler.add_job(
+        sync_mitre,
+        trigger=IntervalTrigger(weeks=1),
+        id="mitre_sync",
+        name="sync_mitre",
+        max_instances=1,
+        coalesce=True,
+        replace_existing=True,
+    )
+    return scheduler
+
+
+async def bootstrap_initial_sync(scheduler: AsyncIOScheduler) -> None:
+    """On startup, kick off an immediate run if the tables are empty so a fresh
+    deployment populates itself without waiting for the first interval."""
+    try:
+        async with SessionLocal() as session:
+            cve_count = await _count_cves(session)
+            mitre_count = await _count_mitre(session)
+    except Exception as exc:  # noqa: BLE001
+        log.error("bootstrap check failed (DB not reachable?): %s", exc)
+        return
+
+    if cve_count == 0:
+        log.info("no CVEs present — scheduling immediate backfill")
+        scheduler.add_job(run_cve_cycle, id="cve_bootstrap", name="initial backfill")
+    if mitre_count == 0:
+        log.info("no MITRE techniques present — scheduling immediate load")
+        scheduler.add_job(sync_mitre, id="mitre_bootstrap", name="initial MITRE load")
+
+
+# ─── CLI entry point ──────────────────────────────────────────────
+async def _cli_main(args: argparse.Namespace) -> None:
+    if args.all or not args.mitre:
+        await run_cve_cycle()
+    if args.all or args.mitre:
+        await sync_mitre()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        prog="python -m backend.sync",
+        description="Trigger a CyberSim data sync manually.",
+    )
+    parser.add_argument(
+        "--mitre", action="store_true",
+        help="Sync only MITRE techniques (skip the CVE cycle).",
+    )
+    parser.add_argument(
+        "--all", action="store_true",
+        help="Run everything: CVE sync, sector scores, and MITRE.",
+    )
+    args = parser.parse_args()
+    asyncio.run(_cli_main(args))
+
+
+if __name__ == "__main__":
+    main()
