@@ -1,0 +1,318 @@
+"""API behaviour: filtering, option counts, paging, changes and the timeline."""
+from __future__ import annotations
+
+from datetime import date, timedelta
+
+import pytest
+
+pytestmark = pytest.mark.asyncio
+
+
+class TestLegacyResponse:
+    async def test_no_parameters_returns_the_original_array(self, client):
+        r = await client.get("/api/cves")
+        assert r.status_code == 200
+        body = r.json()
+        assert isinstance(body, list) and len(body) == 7
+        # Original keys are all still present.
+        assert {"id", "description", "published", "cvss", "severity", "sector"} <= set(
+            body[0]
+        )
+
+    async def test_exploitation_fields_are_added_to_the_legacy_shape(self, client):
+        rows = {c["id"]: c for c in (await client.get("/api/cves")).json()}
+        assert rows["CVE-2026-0001"]["kev"] is True
+        assert rows["CVE-2026-0001"]["kev_date_added"] is not None
+        assert rows["CVE-2026-0003"]["kev"] is False
+        # No estimate stays null, never 0.
+        assert rows["CVE-2026-0005"]["epss"] is None
+
+    async def test_any_parameter_switches_to_the_envelope(self, client):
+        body = (await client.get("/api/cves?page=1")).json()
+        assert isinstance(body, dict)
+        assert set(body) >= {"items", "total", "page", "page_size", "pages", "counts"}
+
+
+class TestFiltering:
+    @pytest.mark.parametrize(
+        "query,expected",
+        [
+            ("sector=Energy", {"CVE-2026-0001", "CVE-2026-0004"}),
+            ("sector=energy", {"CVE-2026-0001", "CVE-2026-0004"}),  # case-insensitive
+            ("sector=Water", set()),
+            ("sector=Unclassified", {"CVE-2026-0006", "CVE-2026-0007"}),
+            ("severity=Critical", {"CVE-2026-0001", "CVE-2026-0002"}),
+            ("severity=Unscored", {"CVE-2026-0007"}),
+            ("kev=true", {"CVE-2026-0001", "CVE-2026-0002"}),
+            ("kev=false", {f"CVE-2026-000{i}" for i in range(3, 8)}),
+            ("new=true", {"CVE-2026-0004"}),
+            ("sector=Telecom&severity=Critical", {"CVE-2026-0002"}),
+            ("sector=Energy&kev=true", {"CVE-2026-0001"}),
+        ],
+    )
+    async def test_filters(self, client, query, expected):
+        body = (await client.get(f"/api/cves?{query}&page_size=100")).json()
+        assert {i["id"] for i in body["items"]} == expected
+        assert body["total"] == len(expected)
+
+    async def test_search_matches_id_and_description(self, client):
+        by_id = (await client.get("/api/cves?q=2026-0003&page_size=100")).json()
+        assert {i["id"] for i in by_id["items"]} == {"CVE-2026-0003"}
+
+        by_text = (await client.get("/api/cves?q=BANK%20payment&page_size=100")).json()
+        assert {i["id"] for i in by_text["items"]} == {"CVE-2026-0006"}
+
+    async def test_search_that_matches_nothing(self, client):
+        body = (await client.get("/api/cves?q=zzzznothing&page_size=100")).json()
+        assert body["items"] == [] and body["total"] == 0
+
+    async def test_new_is_measured_from_the_publication_date(self, client):
+        # Every row was stored at the same moment, as a backfill would do; only
+        # the one published inside the window counts as new.
+        body = (await client.get("/api/cves?new=true&page_size=100")).json()
+        assert body["total"] == 1
+
+    async def test_a_wider_new_window_catches_more(self, client):
+        body = (await client.get("/api/cves?new=true&hours=480&page_size=100")).json()
+        assert body["total"] >= 2
+        assert body["new_within_hours"] == 480
+
+
+class TestCounts:
+    async def test_unfiltered_counts(self, client):
+        counts = (await client.get("/api/cves?page=1")).json()["counts"]
+        assert counts["sector"] == {
+            "All": 7, "Energy": 2, "Water": 0, "Finance": 1, "Telecom": 2,
+            "Unclassified": 2,
+        }
+        assert counts["severity"] == {
+            "All": 7, "Critical": 2, "High": 2, "Medium": 1, "Low": 1, "Unscored": 1,
+        }
+        assert counts["show"] == {
+            "Everything": 7, "Used in attacks": 2, "New in 24 hours": 1,
+        }
+
+    async def test_a_dimension_does_not_narrow_its_own_options(self, client):
+        """Picking Energy must still show what the other sectors would give."""
+        counts = (await client.get("/api/cves?sector=Energy")).json()["counts"]
+        assert counts["sector"]["Telecom"] == 2
+        assert counts["sector"]["All"] == 7
+
+    async def test_other_dimensions_narrow_to_the_active_filter(self, client):
+        counts = (await client.get("/api/cves?sector=Telecom")).json()["counts"]
+        assert counts["severity"]["All"] == 2
+        assert counts["severity"]["Critical"] == 1
+        assert counts["severity"]["Low"] == 0
+        assert counts["show"]["Used in attacks"] == 1
+
+    async def test_counts_respect_the_search_term(self, client):
+        counts = (await client.get("/api/cves?q=2026-0001")).json()["counts"]
+        assert counts["sector"]["All"] == 1
+        assert counts["sector"]["Energy"] == 1
+        assert counts["show"]["Used in attacks"] == 1
+
+    async def test_every_option_is_always_present_even_at_zero(self, client):
+        counts = (await client.get("/api/cves?sector=Water")).json()["counts"]
+        # Water has no CVEs; the row must still be reported, not omitted.
+        assert counts["severity"]["Critical"] == 0
+        assert set(counts["sector"]) == {
+            "All", "Energy", "Water", "Finance", "Telecom", "Unclassified"
+        }
+
+
+class TestSorting:
+    async def test_default_puts_known_exploited_first(self, client):
+        items = (await client.get("/api/cves?page_size=100")).json()["items"]
+        assert [i["id"] for i in items[:2]] == ["CVE-2026-0001", "CVE-2026-0002"]
+        assert all(i["kev"] for i in items[:2])
+
+    async def test_by_cvss(self, client):
+        items = (await client.get("/api/cves?sort=cvss&page_size=100")).json()["items"]
+        scored = [i["cvss"] for i in items if i["cvss"] is not None]
+        assert scored == sorted(scored, reverse=True)
+        # An unscored CVE sorts last rather than counting as 0.
+        assert items[-1]["cvss"] is None
+
+    async def test_by_epss(self, client):
+        items = (await client.get("/api/cves?sort=epss&page_size=100")).json()["items"]
+        scored = [i["epss"] for i in items if i["epss"] is not None]
+        assert scored == sorted(scored, reverse=True)
+        assert items[-1]["epss"] is None
+
+    async def test_by_published(self, client):
+        items = (await client.get("/api/cves?sort=published&page_size=100")).json()[
+            "items"
+        ]
+        dates = [i["published"] for i in items]
+        assert dates == sorted(dates, reverse=True)
+
+    async def test_an_unknown_sort_is_rejected(self, client):
+        assert (await client.get("/api/cves?sort=banana")).status_code == 422
+
+
+class TestPaging:
+    async def test_pages_cover_everything_exactly_once(self, client):
+        seen: list[str] = []
+        for page in (1, 2, 3, 4):
+            body = (await client.get(f"/api/cves?page={page}&page_size=2")).json()
+            seen += [i["id"] for i in body["items"]]
+            assert body["total"] == 7 and body["pages"] == 4
+        assert len(seen) == len(set(seen)) == 7
+
+    async def test_a_page_past_the_end_is_empty_not_an_error(self, client):
+        body = (await client.get("/api/cves?page=99&page_size=2")).json()
+        assert body["items"] == [] and body["total"] == 7
+
+    @pytest.mark.parametrize("query", ["page=0", "page_size=0", "page_size=100000"])
+    async def test_invalid_paging_is_rejected(self, client, query):
+        assert (await client.get(f"/api/cves?{query}")).status_code == 422
+
+
+class TestCveFields:
+    async def test_a_row_carries_what_the_detail_panel_needs(self, client):
+        body = (await client.get("/api/cves?q=2026-0001")).json()
+        row = body["items"][0]
+        assert row["nvd_url"] == "https://nvd.nist.gov/vuln/detail/CVE-2026-0001"
+        assert row["kev"] is True
+        assert row["epss"] == 0.9
+        assert row["cvss"] == 10.0
+
+    async def test_an_unscored_cve_reports_null_not_zero(self, client):
+        body = (await client.get("/api/cves?severity=Unscored")).json()
+        row = body["items"][0]
+        assert row["cvss"] is None
+        assert row["epss"] is None
+        assert row["severity"] == "UNSCORED"
+
+
+class TestChanges:
+    async def test_counts_new_by_publication_date(self, client):
+        body = (await client.get("/api/changes?hours=24")).json()
+        # Only CVE-2026-0004 was published inside the window, even though every
+        # row was stored at once.
+        assert body["new_cves"] == 1
+        assert body["new_critical"] == 0
+        assert body["newly_in_kev"] == 1   # CVE-2026-0001 was added today
+
+    async def test_says_so_when_there_is_no_snapshot_at_all(self, client):
+        body = (await client.get("/api/changes")).json()
+        assert body["snapshot"] == {"current": None, "previous": None}
+        assert "No sector snapshot" in body["detail"]
+        assert body["sector_changes"] == []
+
+    async def test_says_so_when_only_one_snapshot_exists(self, client, add_snapshots):
+        today = date.today()
+        await add_snapshots([
+            {"snapshot_date": today, "sector": "Energy", "risk_score": 8.4,
+             "cve_count": 2, "critical_count": 1, "avg_cvss": 8.6},
+        ])
+        body = (await client.get("/api/changes")).json()
+        assert body["snapshot"]["current"] == today.isoformat()
+        assert body["snapshot"]["previous"] is None
+        assert "nothing to compare" in body["detail"]
+        assert body["sector_changes"] == []
+
+    async def test_reports_only_sectors_that_moved(self, client, add_snapshots):
+        today = date.today()
+        yesterday = today - timedelta(days=1)
+        await add_snapshots([
+            {"snapshot_date": yesterday, "sector": "Energy", "risk_score": 8.4,
+             "cve_count": 2, "critical_count": 1, "avg_cvss": 8.6},
+            {"snapshot_date": yesterday, "sector": "Telecom", "risk_score": 7.2,
+             "cve_count": 2, "critical_count": 1, "avg_cvss": 8.7},
+            {"snapshot_date": today, "sector": "Energy", "risk_score": 8.4,
+             "cve_count": 2, "critical_count": 1, "avg_cvss": 8.6},
+            {"snapshot_date": today, "sector": "Telecom", "risk_score": 7.4,
+             "cve_count": 3, "critical_count": 1, "avg_cvss": 8.5},
+        ])
+        body = (await client.get("/api/changes")).json()
+        assert body["detail"] is None
+        assert body["snapshot"] == {
+            "current": today.isoformat(), "previous": yesterday.isoformat()
+        }
+        # Energy did not move, so it is not reported.
+        assert body["sector_changes"] == [
+            {"sector": "Telecom", "from": 7.2, "to": 7.4, "change": 0.2}
+        ]
+
+    async def test_a_sector_gaining_its_first_score_is_reported(
+        self, client, add_snapshots
+    ):
+        today = date.today()
+        yesterday = today - timedelta(days=1)
+        await add_snapshots([
+            {"snapshot_date": yesterday, "sector": "Water", "risk_score": None,
+             "cve_count": 0, "critical_count": 0, "avg_cvss": None},
+            {"snapshot_date": today, "sector": "Water", "risk_score": 6.1,
+             "cve_count": 1, "critical_count": 0, "avg_cvss": 5.0},
+        ])
+        changes = (await client.get("/api/changes")).json()["sector_changes"]
+        assert changes == [
+            {"sector": "Water", "from": None, "to": 6.1, "change": None}
+        ]
+
+    async def test_empty_database(self, empty_client):
+        body = (await empty_client.get("/api/changes")).json()
+        assert body["new_cves"] == 0 and body["newly_in_kev"] == 0
+        assert body["detail"] is not None
+
+
+class TestTimeline:
+    async def test_returns_what_the_strips_need(self, client):
+        body = (await client.get("/api/timeline?days=90")).json()
+        assert body["days"] == 90
+        assert len(body["items"]) == 7
+        item = body["items"][0]
+        assert set(item) == {
+            "id", "sector", "cvss", "severity", "kev", "published_at"
+        }
+
+    async def test_is_ordered_oldest_first(self, client):
+        items = (await client.get("/api/timeline?days=90")).json()["items"]
+        dates = [i["published_at"] for i in items]
+        assert dates == sorted(dates)
+
+    async def test_window_excludes_older_cves(self, client):
+        body = (await client.get("/api/timeline?days=1")).json()
+        assert {i["id"] for i in body["items"]} == {"CVE-2026-0004"}
+
+    async def test_marks_known_exploited(self, client):
+        items = (await client.get("/api/timeline?days=90")).json()["items"]
+        assert {i["id"] for i in items if i["kev"]} == {
+            "CVE-2026-0001", "CVE-2026-0002"
+        }
+
+    async def test_empty_database(self, empty_client):
+        assert (await empty_client.get("/api/timeline")).json()["items"] == []
+
+
+class TestRiskScores:
+    async def test_parts_add_up_to_each_total(self, client):
+        body = (await client.get("/api/risk-scores")).json()
+        for data in body.values():
+            if data["risk_score"] is None:
+                continue
+            parts = data["parts"]
+            assert round(sum(parts.values()), 1) == data["risk_score"]
+
+    async def test_a_sector_with_no_cves_has_no_score(self, client):
+        body = (await client.get("/api/risk-scores")).json()
+        assert body["Water"]["risk_score"] is None
+        assert body["Water"]["cve_count"] == 0
+
+
+class TestStats:
+    async def test_counts_and_coverage(self, client):
+        body = (await client.get("/api/stats")).json()
+        assert body["total"] == 7
+        assert body["critical"] == 2
+        assert body["unscored"] == 1
+        assert body["unclassified"] == 2
+        assert body["kev"] == 2
+        assert body["with_epss"] == 5
+
+    async def test_a_quiet_week_reports_zeros(self, empty_client):
+        # The trend must not invent counts to look busy.
+        trend = (await empty_client.get("/api/stats")).json()["trend"]
+        assert len(trend) == 7
+        assert all(day["count"] == 0 for day in trend)

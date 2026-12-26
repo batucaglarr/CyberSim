@@ -362,7 +362,14 @@ def compute_risk_scores(cves: list[dict]) -> dict:
         avg_cvss = (score_sums[sector] / scored_n) if scored_n else 0.0
         norm_freq = n / max_count
         w = SECTOR_WEIGHTS[sector]
-        composite = round(avg_cvss * 0.5 + w * 10 * 0.3 + norm_freq * 10 * 0.2, 1)
+        # The three terms of the documented formula, unrounded. Each is already
+        # a number of points out of 10 (CVSS contributes at most 5, sector
+        # weight at most 3, frequency at most 2), so they are on the same scale
+        # as the total and sum to it exactly.
+        part_cvss = avg_cvss * 0.5
+        part_weight = w * 10 * 0.3
+        part_freq = norm_freq * 10 * 0.2
+        composite = round(part_cvss + part_weight + part_freq, 1)
         results[sector] = {
             "sector": sector,
             "risk_score": composite,
@@ -370,5 +377,31 @@ def compute_risk_scores(cves: list[dict]) -> dict:
             "avg_cvss": round(avg_cvss, 2),
             "severity": severity_label(composite),
             "critical_count": critical_counts[sector],
+            "parts": _reconcile_parts(part_cvss, part_weight, part_freq, composite),
         }
     return results
+
+
+def _reconcile_parts(
+    cvss: float, weight: float, frequency: float, total: float
+) -> dict[str, float]:
+    """Round the three parts to 1 dp so they still add up to the total exactly.
+
+    The formula's parts sum to the total before rounding, but rounding each of
+    them independently can leave the displayed parts 0.1 off the displayed
+    total ("why energy scores 8.4" has to be answered by three numbers that add
+    to 8.4). The residual is given to whichever part was rounded furthest, so
+    no part moves by more than one step and the total itself is never changed.
+    """
+    raw = {"cvss": cvss, "weight": weight, "frequency": frequency}
+    rounded = {k: round(v, 1) for k, v in raw.items()}
+    # Work in tenths to avoid binary floating-point noise in the comparison.
+    drift = round(total * 10) - sum(round(v * 10) for v in rounded.values())
+    if drift:
+        step = 1 if drift > 0 else -1
+        for _ in range(abs(drift)):
+            # The part whose rounding moved it furthest in the opposite
+            # direction absorbs the correction first.
+            key = max(raw, key=lambda k: (raw[k] - rounded[k]) * step)
+            rounded[key] = round(rounded[key] + step * 0.1, 1)
+    return rounded

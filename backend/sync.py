@@ -3,14 +3,15 @@
 Jobs
 ----
 1. sync_cves           — every SYNC_INTERVAL_HOURS hours
-2. compute_sector_scores — right after sync_cves, same cadence
-3. sync_mitre          — weekly
+2. enrich_cves         — right after sync_cves (CISA KEV + FIRST EPSS)
+3. compute_sector_scores — right after enrich_cves, same cadence
+4. sync_mitre          — weekly
 
 The scheduler (APScheduler AsyncIOScheduler) is created here and started from
 the FastAPI lifespan handler. A failing sync is logged, records a sync_log row,
 and returns cleanly — it must never crash the app.
 
-Also runnable as a CLI:  python -m backend.sync [--mitre] [--all]
+Also runnable as a CLI:  python -m backend.sync [--mitre] [--enrich] [--all]
 """
 from __future__ import annotations
 
@@ -28,6 +29,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from .classification import compute_risk_scores, cve_risk_score
 from .config import settings
 from .db import SessionLocal
+from .enrich import fetch_epss, fetch_kev, kev_updates
 from .logging_config import get_logger
 from .mitre import fetch_mitre_techniques
 from .models import CVE, MitreTechnique, SectorScore, SyncLog
@@ -189,7 +191,114 @@ async def _write_sync_log(
         log.error("could not write sync_log row: %s", exc)
 
 
-# ─── Job 2: compute_sector_scores ────────────────────────────────
+# ─── Job 2: enrich_cves (CISA KEV + FIRST EPSS) ──────────────────
+async def enrich_cves() -> dict:
+    """Refresh KEV flags and EPSS scores for every stored CVE.
+
+    Runs over all stored CVEs rather than just the ones the last sync returned,
+    because an old CVE can enter KEV long after it was published and EPSS is
+    recalculated daily.
+
+    The two sources are independent and each is contained: a failure in one is
+    logged, leaves the values already in the database untouched, and still lets
+    the other run. Nothing in here can fail the NVD sync — the caller treats a
+    failed enrichment as a non-event.
+    """
+    t0 = time.perf_counter()
+    result = {
+        "kev": "skipped", "epss": "skipped",
+        "kev_changed": 0, "epss_updated": 0, "epss_missing": 0,
+    }
+
+    try:
+        async with SessionLocal() as session:
+            stored = (
+                await session.execute(
+                    select(CVE.cve_id, CVE.kev, CVE.kev_date_added).order_by(CVE.cve_id)
+                )
+            ).all()
+    except Exception as exc:  # noqa: BLE001
+        log.exception("enrich_cves could not read stored CVEs: %s", exc)
+        return {**result, "status": "failed", "error": str(exc)}
+
+    if not stored:
+        log.info("enrich_cves: no CVEs stored yet — nothing to enrich")
+        return {**result, "status": "success"}
+
+    cve_ids = [r.cve_id for r in stored]
+
+    # ─── CISA KEV ───────────────────────────────────────────────
+    try:
+        catalogue = await fetch_kev()
+        updates = kev_updates(
+            [(r.cve_id, r.kev, r.kev_date_added) for r in stored], catalogue
+        )
+        if updates:
+            async with SessionLocal() as session:
+                upd = (
+                    CVE.__table__.update()
+                    .where(CVE.__table__.c.cve_id == bindparam("b_id"))
+                    .values(kev=bindparam("b_kev"), kev_date_added=bindparam("b_date"))
+                )
+                await session.execute(upd, updates)
+                await session.commit()
+        result["kev"] = "success"
+        result["kev_changed"] = len(updates)
+        log.info(
+            "KEV enrichment done | %d of %d stored CVEs in the catalogue, %d rows changed",
+            sum(1 for i in cve_ids if i in catalogue), len(cve_ids), len(updates),
+        )
+    except Exception as exc:  # noqa: BLE001 — must not fail the sync
+        result["kev"] = "failed"
+        result["kev_error"] = str(exc)
+        log.exception("KEV enrichment failed, keeping existing flags: %s", exc)
+
+    # ─── FIRST EPSS ─────────────────────────────────────────────
+    try:
+        scores = await fetch_epss(cve_ids)
+        if scores:
+            now = datetime.now(timezone.utc)
+            rows = [
+                {
+                    "b_id": cve_id,
+                    "b_epss": v["epss"],
+                    "b_pct": v["percentile"],
+                    "b_at": now,
+                }
+                for cve_id, v in scores.items()
+            ]
+            async with SessionLocal() as session:
+                upd = (
+                    CVE.__table__.update()
+                    .where(CVE.__table__.c.cve_id == bindparam("b_id"))
+                    .values(
+                        epss=bindparam("b_epss"),
+                        epss_percentile=bindparam("b_pct"),
+                        enriched_at=bindparam("b_at"),
+                    )
+                )
+                await session.execute(upd, rows)
+                await session.commit()
+        result["epss"] = "success"
+        result["epss_updated"] = len(scores)
+        result["epss_missing"] = len(cve_ids) - len(scores)
+        # CVEs with no estimate keep NULL: absent from the response means
+        # "no estimate", which is not the same as a probability of zero.
+        log.info(
+            "EPSS enrichment done | %d of %d stored CVEs have an estimate",
+            len(scores), len(cve_ids),
+        )
+    except Exception as exc:  # noqa: BLE001 — must not fail the sync
+        result["epss"] = "failed"
+        result["epss_error"] = str(exc)
+        log.exception("EPSS enrichment failed, keeping existing scores: %s", exc)
+
+    status = "success" if "failed" not in (result["kev"], result["epss"]) else "partial"
+    log.info("enrich_cves %s | %.1fs", status, time.perf_counter() - t0)
+    return {**result, "status": status}
+
+
+# ─── Job 3: compute_sector_scores ────────────────────────────────
 async def compute_sector_scores() -> dict:
     """Recompute per-CVE risk_score, then UPSERT today's sector_scores row for
     each of the 4 sectors."""
@@ -273,7 +382,7 @@ async def compute_sector_scores() -> dict:
         return {"status": "failed", "error": str(exc)}
 
 
-# ─── Job 3: sync_mitre ────────────────────────────────────────────
+# ─── Job 4: sync_mitre ────────────────────────────────────────────
 async def sync_mitre() -> dict:
     """Reload MITRE ATT&CK ICS techniques into mitre_techniques."""
     t0 = time.perf_counter()
@@ -293,27 +402,49 @@ async def sync_mitre() -> dict:
                 set_={
                     "name": stmt.excluded.name,
                     "tactic": stmt.excluded.tactic,
+                    "tactics": stmt.excluded.tactics,
                     "description": stmt.excluded.description,
                     "sectors": stmt.excluded.sectors,
                     "updated_at": stmt.excluded.updated_at,
                 },
             )
             await session.execute(stmt)
+
+            # Drop techniques the bundle no longer carries. Without this, a
+            # technique that upstream has revoked or deprecated would stay in
+            # the table from an earlier sync and keep being served, which is
+            # exactly what skipping them at parse time is meant to prevent.
+            current_ids = [r["technique_id"] for r in rows]
+            removed = (
+                await session.execute(
+                    MitreTechnique.__table__.delete()
+                    .where(MitreTechnique.technique_id.not_in(current_ids))
+                    .returning(MitreTechnique.technique_id)
+                )
+            ).scalars().all()
             await session.commit()
 
+        if removed:
+            log.info(
+                "sync_mitre removed %d technique(s) no longer in the bundle: %s",
+                len(removed), ", ".join(sorted(removed)),
+            )
         log.info(
             "sync_mitre done | %d techniques | %.1fs",
             len(rows), time.perf_counter() - t0,
         )
-        return {"status": "success", "count": len(rows)}
+        return {"status": "success", "count": len(rows), "removed": len(removed)}
     except Exception as exc:  # noqa: BLE001
         log.exception("sync_mitre failed: %s", exc)
         return {"status": "failed", "error": str(exc)}
 
 
-# ─── Combined cycle (CVEs then scores, in that order) ─────────────
+# ─── Combined cycle (CVEs, enrichment, then scores, in that order) ──
 async def run_cve_cycle(force_full: bool = False) -> None:
     await sync_cves(force_full=force_full)
+    # Enrichment runs over everything stored, not just what this sync returned,
+    # and its failures are contained inside enrich_cves.
+    await enrich_cves()
     await compute_sector_scores()
 
 
@@ -364,6 +495,11 @@ async def bootstrap_initial_sync(scheduler: AsyncIOScheduler) -> None:
 
 # ─── CLI entry point ──────────────────────────────────────────────
 async def _cli_main(args: argparse.Namespace) -> None:
+    if args.enrich and not args.all:
+        # Enrichment on its own, without touching NVD.
+        await enrich_cves()
+        await compute_sector_scores()
+        return
     if args.all or not args.mitre:
         await run_cve_cycle(force_full=args.force_full)
     if args.all or args.mitre:
@@ -380,8 +516,12 @@ def main() -> None:
         help="Sync only MITRE techniques (skip the CVE cycle).",
     )
     parser.add_argument(
+        "--enrich", action="store_true",
+        help="Refresh CISA KEV flags and FIRST EPSS scores only (no NVD call).",
+    )
+    parser.add_argument(
         "--all", action="store_true",
-        help="Run everything: CVE sync, sector scores, and MITRE.",
+        help="Run everything: CVE sync, enrichment, sector scores, and MITRE.",
     )
     parser.add_argument(
         "--force-full", action="store_true",

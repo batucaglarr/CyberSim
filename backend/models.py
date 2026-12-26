@@ -6,6 +6,7 @@ from decimal import Decimal
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     Date,
     DateTime,
     Index,
@@ -15,6 +16,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.orm import Mapped, mapped_column
@@ -36,6 +38,17 @@ class CVE(Base):
     matched_keyword: Mapped[str | None] = mapped_column(Text)
     cpe_vendor: Mapped[str | None] = mapped_column(Text)        # primary CPE vendor
     cpe_product: Mapped[str | None] = mapped_column(Text)       # primary CPE product
+    # ─── Exploitation data ───────────────────────────────────────
+    # In the CISA KEV catalogue: attackers are known to use this.
+    kev: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false")
+    )
+    kev_date_added: Mapped[date | None] = mapped_column(Date)
+    # FIRST EPSS: probability of exploitation in the next 30 days. NULL means
+    # "no estimate" — it must never be shown or stored as 0.
+    epss: Mapped[Decimal | None] = mapped_column(Numeric(6, 5))
+    epss_percentile: Mapped[Decimal | None] = mapped_column(Numeric(6, 5))
+    enriched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
@@ -47,6 +60,8 @@ class CVE(Base):
         Index("ix_cves_sector", "sector"),
         Index("ix_cves_severity", "severity"),
         Index("ix_cves_cpe_vendor", "cpe_vendor"),
+        Index("ix_cves_kev", "kev"),
+        Index("ix_cves_epss", epss.desc()),
         Index("ix_cves_published_at", published_at.desc()),
         Index("ix_cves_risk_score", risk_score.desc()),
     )
@@ -73,7 +88,10 @@ class MitreTechnique(Base):
 
     technique_id: Mapped[str] = mapped_column(Text, primary_key=True)
     name: Mapped[str | None] = mapped_column(Text)
+    # Kept for older readers; `tactics` is the real list — a technique can
+    # belong to more than one tactic.
     tactic: Mapped[str | None] = mapped_column(Text)
+    tactics: Mapped[list[str] | None] = mapped_column(ARRAY(Text))
     description: Mapped[str | None] = mapped_column(Text)
     sectors: Mapped[list[str] | None] = mapped_column(ARRAY(Text))
     updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
