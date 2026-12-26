@@ -464,3 +464,27 @@ class TestSectorColumnAgreesWithTheFilter:
         # ...and it is not counted as unclassified.
         unclassified = await client.get("/api/cves?sector=Unclassified&page_size=500")
         assert "CVE-2026-77777" not in [i["id"] for i in unclassified.json()["items"]]
+
+    @pytest.mark.asyncio
+    async def test_the_sector_facet_count_matches_what_picking_it_returns(
+            self, client, seeded):
+        """A count of 0 next to an option that returns rows when picked is
+        worse than no count at all."""
+        from backend.models import CVE, CveSector
+        async with seeded() as s:
+            s.add(CVE(cve_id="CVE-2026-77778", description="Advisory only.",
+                      cvss_score=7.0, cvss_source="nvd", severity="HIGH",
+                      sector=None))
+            await s.commit()
+            s.add(CveSector(cve_id="CVE-2026-77778", sector="Water",
+                            source="cisa", evidence="ICSA-26-351-09",
+                            advisory_id="ICSA-26-351-09",
+                            advisory_url="https://www.cisa.gov/x"))
+            await s.commit()
+
+        for option in ("All", "Energy", "Telecom", "Finance", "Water",
+                       "Unclassified"):
+            listed = await client.get(
+                f"/api/cves?sector={option}&page_size=500")
+            body = listed.json()
+            assert body["counts"]["sector"][option] == body["total"], option

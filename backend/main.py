@@ -297,16 +297,22 @@ async def _option_counts(
     """
     counts: dict[str, dict] = {"sector": {}, "severity": {}, "show": {}}
 
-    # Sector: group by sector once, with the other filters applied.
+    # Sector: each option is counted with its own clause, the same one the
+    # filter uses. Grouping on CVE.sector instead would count a CVE that only
+    # a CISA advisory classifies as Unclassified, so a sector could show 0
+    # and still return rows when picked.
     base = _filters(None, severity, kev, new, q, hours)
-    stmt = select(CVE.sector, func.count()).group_by(CVE.sector)
-    if base:
-        stmt = stmt.where(and_(*base))
-    grouped = (await session.execute(stmt)).all()
-    by_sector = {(row[0] or "Unclassified"): row[1] for row in grouped}
+
+    async def _count(extra=None):
+        clauses = list(base) + ([extra] if extra is not None else [])
+        stmt = select(func.count()).select_from(CVE)
+        if clauses:
+            stmt = stmt.where(and_(*clauses))
+        return await session.scalar(stmt) or 0
+
     for option in SECTOR_OPTIONS:
-        counts["sector"][option] = (
-            sum(by_sector.values()) if option == "All" else by_sector.get(option, 0)
+        counts["sector"][option] = await _count(
+            None if option == "All" else _sector_clause(option)
         )
 
     # Severity: same idea, grouped by severity.
