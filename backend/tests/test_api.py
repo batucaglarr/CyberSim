@@ -396,3 +396,36 @@ class TestMultiSectorMembership:
         r = await client.get("/api/cves?sector=Energy&page_size=500")
         items = r.json()["items"]
         assert items and all(i["sector"] == "Energy" for i in items)
+
+
+class TestCvssSource:
+    """The page must be able to say where a score came from."""
+
+    @pytest.mark.asyncio
+    async def test_the_source_is_served_with_each_cve(self, client):
+        r = await client.get("/api/cves?page_size=5")
+        for item in r.json()["items"]:
+            assert "cvss_source" in item
+
+    @pytest.mark.asyncio
+    async def test_a_cisa_scored_cve_reports_cisa(self, client, seeded):
+        from backend.models import CVE
+        async with seeded() as s:
+            s.add(CVE(cve_id="CVE-2026-99999", description="Advisory-scored.",
+                      cvss_score=8.1, cvss_source="cisa", severity="HIGH",
+                      sector="Water"))
+            await s.commit()
+        r = await client.get("/api/cves?q=CVE-2026-99999&page_size=1")
+        item = r.json()["items"][0]
+        assert item["cvss"] == 8.1 and item["cvss_source"] == "cisa"
+
+    @pytest.mark.asyncio
+    async def test_an_unscored_cve_has_no_source_and_no_zero(self, client, seeded):
+        from backend.models import CVE
+        async with seeded() as s:
+            s.add(CVE(cve_id="CVE-2026-99998", description="No score anywhere.",
+                      cvss_score=None, cvss_source=None, severity="UNSCORED"))
+            await s.commit()
+        r = await client.get("/api/cves?q=CVE-2026-99998&page_size=1")
+        item = r.json()["items"][0]
+        assert item["cvss"] is None and item["cvss_source"] is None

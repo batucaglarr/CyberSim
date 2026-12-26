@@ -148,6 +148,10 @@ def build_record(item: dict) -> dict:
         "cve_id": cve_id,
         "description": desc[:300],
         "cvss_score": score,
+        # NVD is authoritative when it has a score. A CVE published days ago
+        # often has none yet; sync.py fills that from the CISA advisory and
+        # relabels the source, so the page can say which it is showing.
+        "cvss_source": "nvd" if score is not None else None,
         "severity": severity_label(score),
         "sector": sector,
         "matched_keyword": matched_keyword,
@@ -223,3 +227,43 @@ async def fetch_incremental(since: datetime) -> list[dict]:
             )
             all_records.update(window)
     return list(all_records.values())
+
+
+async def fetch_by_ids(
+    cve_ids: list[str],
+) -> tuple[list[dict], list[str], list[str]]:
+    """Fetch specific CVEs by exact id.
+
+    NVD's `cveId` parameter takes one id per request, so this is paced by the
+    same INTER_REQUEST_DELAY as every other call here — 0.6s with an API key,
+    6s without, which is inside NVD's published limits either way.
+
+    A bulk date-range fetch would be fewer requests, but the last 90 days hold
+    over 50,000 CVEs and we want a few hundred of them; asking for exactly the
+    ids an advisory named is far less traffic, and it never guesses.
+
+    Returns (records, not_found, failed). `not_found` are ids NVD has no entry
+    for; `failed` are ids whose request did not succeed after retries, which
+    are kept separate so a network problem is never recorded as "no such CVE".
+    """
+    records: list[dict] = []
+    not_found: list[str] = []
+    failed: list[str] = []
+
+    async with httpx.AsyncClient() as client:
+        for i, cve_id in enumerate(cve_ids):
+            if i:
+                await asyncio.sleep(INTER_REQUEST_DELAY)
+            try:
+                data = await _get(client, {"cveId": cve_id})
+            except Exception as exc:  # noqa: BLE001 - retries are inside _get
+                log.warning("NVD lookup failed for %s: %s", cve_id, exc)
+                failed.append(cve_id)
+                continue
+            items = data.get("vulnerabilities") or []
+            if not items:
+                not_found.append(cve_id)
+                continue
+            records.append(build_record(items[0]))
+
+    return records, not_found, failed

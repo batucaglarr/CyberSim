@@ -78,6 +78,9 @@ class Advisory:
     cve_ids: tuple[str, ...]
     sectors: tuple[str, ...]      # our names, e.g. ("Energy", "Telecom")
     raw_sectors: str              # exactly what CISA wrote, for auditing
+    # {cve_id: base_score}. Only used when NVD has no score for that CVE yet,
+    # which is common for a CVE published in the last few days.
+    cve_scores: dict[str, float]
 
 
 def map_sectors(note_text: str | None) -> tuple[tuple[str, ...], str]:
@@ -128,11 +131,19 @@ def parse_advisory(payload: dict) -> Advisory | None:
     sectors, raw = map_sectors(note_text)
 
     cves: list[str] = []
+    scores: dict[str, float] = {}
     for vuln in payload.get("vulnerabilities") or []:
         cve = (vuln.get("cve") or "").strip().upper()
         # Exact CVE IDs only. Never derive one from a product or vendor name.
-        if cve.startswith("CVE-") and cve not in cves:
+        if not cve.startswith("CVE-"):
+            continue
+        if cve not in cves:
             cves.append(cve)
+        score = _base_score(vuln)
+        # Several score blocks can cover different products; keep the highest,
+        # which is the one an advisory's own summary leads with.
+        if score is not None and score > scores.get(cve, -1.0):
+            scores[cve] = score
 
     return Advisory(
         advisory_id=advisory_id,
@@ -142,7 +153,32 @@ def parse_advisory(payload: dict) -> Advisory | None:
         cve_ids=tuple(cves),
         sectors=sectors,
         raw_sectors=raw[:500],
+        cve_scores=scores,
     )
+
+
+def _base_score(vuln: dict) -> float | None:
+    """The CVSS base score a CSAF advisory published for one vulnerability.
+
+    CSAF can carry v2, v3 and v4 blocks. We prefer the newest present, because
+    that is the one CISA leads with, and we accept only a number in range —
+    a malformed block is treated as no score rather than as a zero.
+    """
+    best: float | None = None
+    for block in vuln.get("scores") or []:
+        for key in ("cvss_v4", "cvss_v3", "cvss_v2"):
+            metric = block.get(key)
+            if not isinstance(metric, dict):
+                continue
+            raw = metric.get("baseScore")
+            try:
+                value = float(raw)
+            except (TypeError, ValueError):
+                continue
+            if 0.0 <= value <= 10.0 and (best is None or value > best):
+                best = value
+            break      # newest version present in this block wins
+    return best
 
 
 def parse_changes(text: str) -> list[tuple[str, datetime]]:

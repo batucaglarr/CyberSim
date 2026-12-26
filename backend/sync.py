@@ -18,7 +18,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import time
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import httpx
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -29,17 +29,20 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from .cisa import Advisory, fetch_advisories, fetch_changes
 from .classification import (
+    SECTOR_WEIGHTS,
     VENDOR_SECTOR,
     compute_risk_scores,
     cve_risk_score,
+    severity_label,
 )
 from .config import settings
 from .db import SessionLocal
 from .enrich import fetch_epss, fetch_kev, kev_updates
 from .logging_config import get_logger
 from .mitre import fetch_mitre_techniques
-from .models import CVE, CisaAdvisory, CveSector, MitreTechnique, SectorScore, SyncLog
-from .nvd import fetch_backfill, fetch_incremental
+from .models import (AdvisoryCveLookup, CVE, CisaAdvisory, CveSector,
+                     MitreTechnique, SectorScore, SyncLog)
+from .nvd import fetch_backfill, fetch_by_ids, fetch_incremental
 
 log = get_logger("sync")
 
@@ -135,11 +138,16 @@ async def sync_cves(force_full: bool = False) -> dict:
 
 
 async def _upsert_cves(session: AsyncSession, records: list[dict]) -> None:
+    if not records:
+        # An empty VALUES list builds a single all-NULL row, which fails on the
+        # primary key. Nothing to write is not an error.
+        return
     rows = [
         {
             "cve_id": r["cve_id"],
             "description": r["description"] or "",
             "cvss_score": r["cvss_score"],
+            "cvss_source": r.get("cvss_source"),
             "severity": r["severity"],
             "sector": r["sector"],
             "risk_score": cve_risk_score(r["cvss_score"], r["sector"]),
@@ -157,6 +165,7 @@ async def _upsert_cves(session: AsyncSession, records: list[dict]) -> None:
         set_={
             "description": stmt.excluded.description,
             "cvss_score": stmt.excluded.cvss_score,
+            "cvss_source": stmt.excluded.cvss_source,
             "severity": stmt.excluded.severity,
             "sector": stmt.excluded.sector,
             "risk_score": stmt.excluded.risk_score,
@@ -337,6 +346,7 @@ async def _upsert_advisories(session: AsyncSession, advisories: list[Advisory],
         "sectors": list(a.sectors),
         "raw_sectors": a.raw_sectors,
         "cve_ids": list(a.cve_ids),
+        "cve_scores": a.cve_scores or None,
         "source_changed_at": changed_at.get(a.advisory_id),
         "fetched_at": now,
     } for a in advisories]
@@ -347,6 +357,7 @@ async def _upsert_advisories(session: AsyncSession, advisories: list[Advisory],
             index_elements=[CisaAdvisory.advisory_id],
             set_={
                 "title": stmt.excluded.title,
+                "cve_scores": stmt.excluded.cve_scores,
                 "release_date": stmt.excluded.release_date,
                 "url": stmt.excluded.url,
                 "sectors": stmt.excluded.sectors,
@@ -372,15 +383,20 @@ async def sync_cisa_advisories() -> dict:
             rows = _recent_paths(await fetch_changes(client))
 
             async with SessionLocal() as session:
-                known = {
-                    r[0]: r[1] for r in (await session.execute(
-                        select(CisaAdvisory.advisory_id,
-                               CisaAdvisory.source_changed_at))).all()
-                }
+                stored = (await session.execute(
+                    select(CisaAdvisory.advisory_id,
+                           CisaAdvisory.source_changed_at,
+                           CisaAdvisory.cve_scores))).all()
+            known = {r[0]: r[1] for r in stored}
+            # An advisory stored before we started reading CVSS out of CSAF has
+            # no score map. Treat that as stale so the scores are backfilled
+            # once, rather than needing a manual wipe.
+            unscored = {r[0] for r in stored if r[2] is None}
 
             stale = [(p, t) for p, t in rows
                      if known.get(_advisory_id_of(p)) is None
-                     or known[_advisory_id_of(p)] < t]
+                     or known[_advisory_id_of(p)] < t
+                     or _advisory_id_of(p) in unscored]
             if not stale:
                 log.info("CISA advisories already current | %d stored", len(known))
                 return {"status": "success", "fetched": 0, "stored": len(known)}
@@ -410,7 +426,176 @@ async def sync_cisa_advisories() -> dict:
             "failed": failures, "stored": total}
 
 
-# ─── Job 4: resolve every CVE's sectors ───────────────────────────
+# ─── Job 4: CVEs named by CISA advisories ─────────────────────────
+# Our NVD sync finds CVEs by keyword, which misses whole sectors: a water
+# utility CVE whose description never says "water" is simply never fetched.
+# CISA's own advisories name their CVEs by exact id, so this job asks NVD for
+# the ones we do not already hold.
+#
+# Three rules keep this honest:
+#   * The 90-day rule is unchanged and is applied to the CVE's own published
+#     date, never the advisory's. An advisory published yesterday about a CVE
+#     from 2019 brings in nothing.
+#   * Only exact CVE ids are used. Nothing is ever inferred from a vendor or
+#     product name.
+#   * All four sectors are ingested, not only Water, so the comparison between
+#     sectors stays fair.
+
+# Only an advisory released inside the window can name a CVE published inside
+# it, since an advisory cannot cite a CVE that did not exist yet. The margin
+# covers release dates recorded a few days either side of publication.
+ADVISORY_LOOKBACK_MARGIN_DAYS = 14
+
+# Outcomes that will not change if we ask again, so those ids are never
+# re-requested. Everything else is retried on the next run.
+SETTLED_OUTCOMES = ("imported", "too_old")
+
+
+def _window_start(days: int = BACKFILL_DAYS) -> datetime:
+    return datetime.now(timezone.utc) - timedelta(days=days)
+
+
+async def _candidate_ids(session: AsyncSession, days: int) -> list[str]:
+    """CVE ids named by a recent advisory in our sectors that we lack.
+
+    Ids whose recorded outcome cannot change are left out. A CVE's published
+    date only moves further into the past, so `too_old` is permanent, and one
+    we already imported is held anyway. `not_found` and `failed` are kept out
+    of that set deliberately: NVD may publish a reserved id later, and a
+    network error must never become a permanent decision about a real CVE.
+    """
+    cutoff = (_window_start(days)
+              - timedelta(days=ADVISORY_LOOKBACK_MARGIN_DAYS)).date()
+    rows = (await session.execute(
+        select(CisaAdvisory.sectors, CisaAdvisory.cve_ids)
+        .where(CisaAdvisory.release_date >= cutoff)
+    )).all()
+
+    named: set[str] = set()
+    for sectors, cve_ids in rows:
+        if not sectors or not cve_ids:
+            continue
+        if not set(sectors) & set(SECTOR_WEIGHTS):
+            continue
+        named.update(cve_ids)
+    if not named:
+        return []
+
+    have = set((await session.execute(
+        select(CVE.cve_id).where(CVE.cve_id.in_(named)))).scalars())
+    settled = set((await session.execute(
+        select(AdvisoryCveLookup.cve_id)
+        .where(AdvisoryCveLookup.cve_id.in_(named))
+        .where(AdvisoryCveLookup.outcome.in_(SETTLED_OUTCOMES)))).scalars())
+    return sorted(named - have - settled)
+
+
+async def _advisory_scores(session: AsyncSession, cve_ids: list[str]) -> dict:
+    """The best CVSS any advisory published for each of these CVEs."""
+    if not cve_ids:
+        return {}
+    wanted = set(cve_ids)
+    best: dict[str, float] = {}
+    rows = (await session.execute(
+        select(CisaAdvisory.cve_scores).where(CisaAdvisory.cve_scores.isnot(None))
+    )).scalars()
+    for scores in rows:
+        for cve_id, value in (scores or {}).items():
+            if cve_id in wanted and value is not None:
+                if value > best.get(cve_id, -1.0):
+                    best[cve_id] = float(value)
+    return best
+
+
+async def _record_lookups(session: AsyncSession, outcomes: dict, now: datetime) -> None:
+    """Remember what NVD said, so a repeat run does not ask again."""
+    rows = [{"cve_id": cve_id, "outcome": outcome,
+             "published_at": published, "checked_at": now}
+            for cve_id, (outcome, published) in outcomes.items()]
+    if not rows:
+        return
+    for chunk in (rows[i:i + 500] for i in range(0, len(rows), 500)):
+        stmt = pg_insert(AdvisoryCveLookup).values(chunk)
+        await session.execute(stmt.on_conflict_do_update(
+            index_elements=[AdvisoryCveLookup.cve_id],
+            set_={"outcome": stmt.excluded.outcome,
+                  "published_at": stmt.excluded.published_at,
+                  "checked_at": stmt.excluded.checked_at},
+        ))
+
+
+async def ingest_advisory_cves(days: int = BACKFILL_DAYS,
+                               limit: int | None = None) -> dict:
+    """Fetch CVEs that CISA advisories name and we do not hold.
+
+    Repeating this is safe: rows are upserted by CVE id, and every id asked
+    about is recorded, so nothing is fetched or inserted twice.
+    """
+    started = datetime.now(timezone.utc)
+    cutoff = _window_start(days)
+
+    try:
+        async with SessionLocal() as session:
+            candidates = await _candidate_ids(session, days)
+        if limit is not None:
+            candidates = candidates[:limit]
+        if not candidates:
+            log.info("No new advisory CVEs to fetch")
+            return {"status": "success", "candidates": 0, "imported": 0,
+                    "too_old": 0, "not_found": 0, "failed": 0}
+
+        log.info("Fetching %d CVEs named by CISA advisories", len(candidates))
+        records, not_found, failed = await fetch_by_ids(candidates)
+
+        # The 90-day rule, on the CVE's own published date.
+        fresh, too_old = [], []
+        for rec in records:
+            published = rec.get("published_at")
+            (fresh if published and published >= cutoff else too_old).append(rec)
+
+        async with SessionLocal() as session:
+            scores = await _advisory_scores(session, [r["cve_id"] for r in fresh])
+            from_cisa = 0
+            for rec in fresh:
+                if rec["cvss_score"] is None and rec["cve_id"] in scores:
+                    # NVD has not scored it yet but the advisory did. Store the
+                    # advisory's score and say so; without a score anywhere it
+                    # stays unscored rather than being counted as a zero.
+                    value = scores[rec["cve_id"]]
+                    rec["cvss_score"] = value
+                    rec["cvss_source"] = "cisa"
+                    rec["severity"] = severity_label(value)
+                    from_cisa += 1
+            await _upsert_cves(session, fresh)
+
+            outcomes = {r["cve_id"]: ("imported", r.get("published_at")) for r in fresh}
+            outcomes |= {r["cve_id"]: ("too_old", r.get("published_at")) for r in too_old}
+            outcomes |= {cve_id: ("not_found", None) for cve_id in not_found}
+            # Recorded for the audit trail, but not settled: see
+            # SETTLED_OUTCOMES. Both are asked again on the next run.
+            outcomes |= {cve_id: ("failed", None) for cve_id in failed}
+            await _record_lookups(session, outcomes, started)
+            await session.commit()
+
+        log.info(
+            "Advisory CVE import | %d asked | %d imported (%d scored from CISA) "
+            "| %d too old | %d unknown to NVD | %d failed | %.1fs",
+            len(candidates), len(fresh), from_cisa, len(too_old),
+            len(not_found), len(failed),
+            (datetime.now(timezone.utc) - started).total_seconds(),
+        )
+        return {"status": "success", "candidates": len(candidates),
+                "imported": len(fresh), "scored_from_cisa": from_cisa,
+                "too_old": len(too_old), "not_found": len(not_found),
+                "failed": len(failed)}
+
+    except Exception as exc:  # noqa: BLE001
+        # Never fail the cycle: whatever is already stored stays usable.
+        log.error("Advisory CVE import failed, keeping stored CVEs: %s", exc)
+        return {"status": "failed", "error": str(exc)}
+
+
+# ─── Job 5: resolve every CVE's sectors ───────────────────────────
 async def resolve_sectors() -> dict:
     """Rebuild cve_sectors from the three sources, in priority order.
 
@@ -478,7 +663,7 @@ async def resolve_sectors() -> dict:
             **counts}
 
 
-# ─── Job 5: compute_sector_scores ────────────────────────────────
+# ─── Job 6: compute_sector_scores ────────────────────────────────
 async def compute_sector_scores() -> dict:
     """Recompute per-CVE risk_score, then UPSERT today's sector_scores row for
     each of the 4 sectors."""
@@ -584,7 +769,7 @@ async def compute_sector_scores() -> dict:
         return {"status": "failed", "error": str(exc)}
 
 
-# ─── Job 4: sync_mitre ────────────────────────────────────────────
+# ─── Job 7: sync_mitre ────────────────────────────────────────────
 async def sync_mitre() -> dict:
     """Reload MITRE ATT&CK ICS techniques into mitre_techniques."""
     t0 = time.perf_counter()
@@ -644,12 +829,14 @@ async def sync_mitre() -> dict:
 # ─── Combined cycle (CVEs, enrichment, then scores, in that order) ──
 async def run_cve_cycle(force_full: bool = False) -> None:
     await sync_cves(force_full=force_full)
-    # Enrichment runs over everything stored, not just what this sync returned,
-    # and its failures are contained inside enrich_cves.
-    await enrich_cves()
-    # CISA advisories are a classification source, so they are imported before
-    # sectors are resolved. Their failure is contained and never stops the run.
+    # CISA advisories come next: they are both a classification source and the
+    # list of CVE ids our keyword search missed.
     await sync_cisa_advisories()
+    await ingest_advisory_cves()
+    # Enrichment runs after ingestion, over everything stored, so CVEs that
+    # arrived from an advisory get their KEV and EPSS in the same cycle. Its
+    # failures are contained inside enrich_cves.
+    await enrich_cves()
     await resolve_sectors()
     await compute_sector_scores()
 
@@ -701,6 +888,14 @@ async def bootstrap_initial_sync(scheduler: AsyncIOScheduler) -> None:
 
 # ─── CLI entry point ──────────────────────────────────────────────
 async def _cli_main(args: argparse.Namespace) -> None:
+    if args.ingest and not args.all:
+        # Fetch the CVEs CISA advisories name, enrich them, re-resolve and
+        # re-score — without a full NVD keyword sync.
+        await ingest_advisory_cves(limit=args.limit)
+        await enrich_cves()
+        await resolve_sectors()
+        await compute_sector_scores()
+        return
     if args.cisa and not args.all:
         await sync_cisa_advisories()
         await resolve_sectors()
@@ -733,6 +928,15 @@ def main() -> None:
     parser.add_argument(
         "--cisa", action="store_true",
         help="Import CISA ICS advisories and re-resolve sectors only.",
+    )
+    parser.add_argument(
+        "--ingest", action="store_true",
+        help="Fetch CVEs named by CISA advisories that we do not hold, then "
+             "enrich, re-resolve sectors and re-score.",
+    )
+    parser.add_argument(
+        "--limit", type=int, default=None,
+        help="With --ingest: stop after this many CVE lookups (for a dry run).",
     )
     parser.add_argument(
         "--all", action="store_true",

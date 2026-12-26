@@ -26,16 +26,18 @@ Data is persisted in **PostgreSQL** (Supabase). A background worker syncs NVD an
 NVD API ──┐
 CISA KEV ─┤
 FIRST EPSS┼──▶  Background worker (APScheduler)  ──▶  PostgreSQL  ──▶  FastAPI  ──▶  Frontend
-MITRE ────┘     sync_cves / enrich_cves / sync_cisa_advisories /
-                resolve_sectors / compute_sector_scores / sync_mitre
+MITRE ────┘     sync_cves / sync_cisa_advisories / ingest_advisory_cves /
+                enrich_cves / resolve_sectors / compute_sector_scores / sync_mitre
 ```
 
 The worker runs inside the FastAPI process (started in the lifespan handler):
 
 - **sync_cves** — every `SYNC_INTERVAL_HOURS` (default 4h). Incremental by `lastModStartDate`/`lastModEndDate`; full 90-day backfill on first run. Paginated (2000/page), chunked to NVD's 120-day cap, retried with exponential backoff, and recorded in `sync_log`.
-- **enrich_cves** — right after each CVE sync, over all stored CVEs. Downloads the CISA KEV catalogue once and matches on CVE ID, then fetches EPSS in batches sized to the API's documented limits. KEV and EPSS are separate steps: either can fail, be logged, and leave existing values untouched without failing the sync.
+- **enrich_cves** — over all stored CVEs. Downloads the CISA KEV catalogue once and matches on CVE ID, then fetches EPSS in batches sized to the API's documented limits. KEV and EPSS are separate steps: either can fail, be logged, and leave existing values untouched without failing the sync.
 - **sync_cisa_advisories** — right after enrichment. Reads `changes.csv` from the CISA CSAF repository and downloads only the ICS advisories that changed since the last run (last 2 years). If CISA is unreachable the step is logged as failed and the stored advisories are kept: the cycle continues on the last good data rather than losing it.
-- **resolve_sectors** — right after the advisory import. Rebuilds `cve_sectors`, one row per (CVE, sector) with the rule behind it. Sources are tried in order — CISA advisory, then CPE vendor/product, then description keyword — and a later source is used only when the earlier one names none of the four sectors we track. Matching is on exact CVE ID; a vendor name is never used to guess which advisory applies. A CVE can belong to several sectors.
+- **ingest_advisory_cves** — right after the advisory import. Our NVD sync finds CVEs by keyword, which misses whole sectors: a water-utility CVE whose description never says "water" is never fetched. This job asks NVD for the exact CVE ids that recent advisories name in our four sectors and that we do not already hold. The 90-day rule is unchanged and applied to the **CVE's own published date**, never the advisory's, so a new advisory about an old CVE brings in nothing. Requests are one id each, paced by the same inter-request delay as the rest of the NVD client. Every id asked about is recorded in `advisory_cve_lookups`, so repeating the import neither duplicates rows nor re-asks about a CVE that fell outside the window.
+- **enrich_cves** — runs after ingestion so CVEs that arrived from an advisory get their KEV and EPSS in the same cycle.
+- **resolve_sectors** — right after enrichment. Rebuilds `cve_sectors`, one row per (CVE, sector) with the rule behind it. Sources are tried in order — CISA advisory, then CPE vendor/product, then description keyword — and a later source is used only when the earlier one names none of the four sectors we track. Matching is on exact CVE ID; a vendor name is never used to guess which advisory applies. A CVE can belong to several sectors.
 - **compute_sector_scores** — right after sector resolution. Recomputes risk and writes a daily snapshot row per sector into `sector_scores` (the real time series behind `/api/trend`).
 - **sync_mitre** — weekly. Reloads MITRE ATT&CK for ICS into `mitre_techniques`.
 
@@ -261,11 +263,12 @@ are looking at is just the URL.
 
 | Table              | Purpose                                                              |
 |--------------------|----------------------------------------------------------------------|
-| `cves`             | One row per CVE (description, CVSS, severity, sector, risk score, `kev`, `kev_date_added`, `epss`, `epss_percentile`, `enriched_at`) |
+| `cves`             | One row per CVE (description, CVSS, `cvss_source`, severity, sector, risk score, `kev`, `kev_date_added`, `epss`, `epss_percentile`, `enriched_at`) |
 | `sector_scores`    | Daily snapshot per sector — the real risk-score time series          |
 | `mitre_techniques` | MITRE ATT&CK for ICS techniques, classified by sector                |
 | `cisa_advisories`  | CISA ICS advisories: id, title, release date, URL, sectors, CVE IDs   |
 | `cve_sectors`      | One row per (CVE, sector) with the source (cisa/cpe/keyword), the evidence and the advisory URL |
+| `advisory_cve_lookups` | Every CVE id asked of NVD because an advisory named it, and the outcome (imported / too_old / not_found / failed) |
 | `sync_log`         | One row per sync run for observability                               |
 
 Migrations are managed with Alembic (`backend/alembic/`). Apply with `alembic upgrade head` from the project root.
@@ -276,7 +279,7 @@ Migrations are managed with Alembic (`backend/alembic/`). Apply with `alembic up
 - **CISA KEV**: `https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json` — one download per run, matched on CVE ID
 - **FIRST EPSS**: `https://api.first.org/data/v1/epss` — IDs are batched to stay inside the documented 2000-character limit on the `cve` parameter, with retry and backoff per batch. No EPSS value is stored as `NULL` and shown as "No estimate", never as 0.
 - **MITRE ATT&CK for ICS**: `https://github.com/mitre/cti` (ICS attack bundle). The ATT&CK group entries are also the source for the threat groups in `backend/actors.py`.
-- **CISA CSAF advisories**: `https://github.com/cisagov/CSAF` (`csaf_files/OT/white`). Each advisory names its critical-infrastructure sectors in `document.notes[]`, under the note titled "Critical infrastructure sectors". Only Energy, Financial Services, Water and Wastewater Systems, and Communications are mapped, to Energy, Finance, Water and Telecom. The import classifies CVEs we already hold; it does not ingest new ones, so nothing older can enter the current 90-day score.
+- **CISA CSAF advisories**: `https://github.com/cisagov/CSAF` (`csaf_files/OT/white`). Each advisory names its critical-infrastructure sectors in `document.notes[]`, under the note titled "Critical infrastructure sectors". Only Energy, Financial Services, Water and Wastewater Systems, and Communications are mapped, to Energy, Finance, Water and Telecom. Advisories are also the source for **ingest_advisory_cves**, which fetches the CVEs they name by exact id. CSAF carries a CVSS per vulnerability; when NVD has no score for a CVE yet, that score is stored with `cvss_source = 'cisa'` and the page says so. With neither source scoring it, the CVE stays unscored — never zero.
 
 All are credited in the dashboard footer.
 

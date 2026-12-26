@@ -19,7 +19,7 @@ from sqlalchemy import (
     func,
     text,
 )
-from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .db import Base
@@ -31,6 +31,9 @@ class CVE(Base):
     cve_id: Mapped[str] = mapped_column(Text, primary_key=True)
     description: Mapped[str] = mapped_column(Text, nullable=False)
     cvss_score: Mapped[Decimal | None] = mapped_column(Numeric(3, 1))
+    # Where cvss_score came from: "nvd", or "cisa" when NVD had no score yet
+    # and the advisory that named the CVE carried one. NULL when unscored.
+    cvss_source: Mapped[str | None] = mapped_column(Text)
     severity: Mapped[str | None] = mapped_column(Text)          # CRITICAL/HIGH/MEDIUM/LOW
     sector: Mapped[str | None] = mapped_column(Text)            # energy/water/finance/telecom/null
     risk_score: Mapped[Decimal | None] = mapped_column(Numeric(3, 1))
@@ -125,6 +128,9 @@ class CisaAdvisory(Base):
     # Verbatim CISA text, so any mapping decision stays auditable.
     raw_sectors: Mapped[str | None] = mapped_column(Text)
     cve_ids: Mapped[list[str] | None] = mapped_column(ARRAY(Text))
+    # {cve_id: base_score} as the advisory published it, used only when NVD
+    # has no score for that CVE yet.
+    cve_scores: Mapped[dict | None] = mapped_column(JSONB)
     source_changed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     fetched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
@@ -156,4 +162,23 @@ class CveSector(Base):
     __table_args__ = (
         Index("ix_cve_sectors_sector", "sector"),
         Index("ix_cve_sectors_source", "source"),
+    )
+
+
+class AdvisoryCveLookup(Base):
+    """What NVD said about a CVE id we found in a CISA advisory.
+
+    Kept so the import is cheap to repeat: a CVE published outside the 90-day
+    window is recorded once as `too_old` instead of being requested again on
+    every run.
+    """
+
+    __tablename__ = "advisory_cve_lookups"
+
+    cve_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    # imported | too_old | not_found | failed
+    outcome: Mapped[str] = mapped_column(Text, nullable=False)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    checked_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
     )

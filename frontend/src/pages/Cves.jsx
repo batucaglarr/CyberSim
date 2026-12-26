@@ -275,7 +275,16 @@ function Detail({ cve, onExport }) {
       >
         {fmtCvss(cve.cvss)}
       </div>
-      <div style={{ color: 'var(--mute)', marginTop: 4 }}>CVSS, how bad</div>
+      {/* NVD is the usual source. A CVE published in the last few days often
+          has no NVD score yet, and we show the one its CISA advisory gave
+          instead — said plainly, rather than passed off as NVD's. */}
+      <div style={{ color: 'var(--mute)', marginTop: 4 }}>
+        {cve.cvss === null
+          ? 'CVSS, how bad'
+          : cve.cvss_source === 'cisa'
+            ? 'CVSS, how bad — scored by CISA, not yet by NVD'
+            : 'CVSS, how bad'}
+      </div>
 
       <h2 className="section-title" style={{ margin: '10px 0 4px' }}>{cve.id}</h2>
       <p className="lede" style={{ margin: '0 0 18px' }}>{cve.description}</p>

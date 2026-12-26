@@ -101,6 +101,10 @@ def _cve_row(row: CVE) -> dict:
         "description": row.description,
         "published": row.published_at.isoformat() if row.published_at else None,
         "cvss": float(row.cvss_score) if row.cvss_score is not None else None,
+        # "nvd" or "cisa": a CVE published days ago often has no NVD score yet,
+        # and the page says which source it is showing rather than passing an
+        # advisory's score off as NVD's.
+        "cvss_source": row.cvss_source,
         "severity": row.severity,
         "sector": row.sector,
         "risk_score": float(row.risk_score) if row.risk_score is not None else None,
