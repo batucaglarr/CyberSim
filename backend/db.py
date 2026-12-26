@@ -75,6 +75,29 @@ def get_connect_args() -> dict:
     }
 
 
+# Supabase's pooler in session mode allows a fixed number of client
+# connections (15 on the default plan) across everything that connects with
+# these credentials. SQLAlchemy's defaults — pool_size 5 with max_overflow 10 —
+# let a single process open all 15 by itself, so a second process (a local run
+# alongside the deployed one, a migration, a manual sync) is refused with
+# "max clients reached in session mode". Bounding the pool here leaves room for
+# the other users of that quota; a page that opens several requests at once
+# queues for a connection instead of failing.
+DEFAULT_POOL_SIZE = 5
+DEFAULT_MAX_OVERFLOW = 2
+
+
+def _pool_settings() -> dict:
+    return {
+        "pool_size": int(os.getenv("DB_POOL_SIZE", str(DEFAULT_POOL_SIZE))),
+        "max_overflow": int(os.getenv("DB_MAX_OVERFLOW", str(DEFAULT_MAX_OVERFLOW))),
+        # Wait for a free connection rather than erroring instantly under load.
+        "pool_timeout": int(os.getenv("DB_POOL_TIMEOUT", "30")),
+        # Drop connections the pooler may already have closed underneath us.
+        "pool_recycle": int(os.getenv("DB_POOL_RECYCLE", "1800")),
+    }
+
+
 def _make_engine():
     if not settings.database_url:
         raise RuntimeError(
@@ -86,6 +109,7 @@ def _make_engine():
         echo=False,
         pool_pre_ping=True,
         connect_args=get_connect_args(),
+        **_pool_settings(),
     )
 
 

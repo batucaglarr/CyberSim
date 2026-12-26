@@ -4,7 +4,9 @@ A full-stack Security Operations Center (SOC) dashboard for critical infrastruct
 
 ## Overview
 
-CyberSim ingests CVE data from the NVD (National Vulnerability Database), maps vulnerabilities to critical infrastructure sectors (Energy, Water, Finance, Telecom), computes composite risk scores, and overlays MITRE ATT&CK/ICS techniques — all displayed in a Bloomberg-terminal-style dark dashboard with a live threat-actor world map.
+CyberSim ingests CVE data from the NVD (National Vulnerability Database), maps vulnerabilities to critical infrastructure sectors (Energy, Water, Finance, Telecom), computes composite risk scores, and overlays MITRE ATT&CK for ICS techniques. Each CVE is then enriched with **CISA KEV** (is it known to be used in attacks?) and **FIRST EPSS** (the estimated chance of exploitation in the next 30 days).
+
+The interface is black, white and grey. Orange marks one thing only: a CVE in the CISA KEV catalogue. Every figure on screen comes from the API — nothing is derived or filled in by the browser.
 
 Data is persisted in **PostgreSQL** (Supabase). A background worker syncs NVD and MITRE on a schedule; the API only ever reads from the database, so **no user request ever hits the NVD API**.
 
@@ -15,21 +17,23 @@ Data is persisted in **PostgreSQL** (Supabase). A background worker syncs NVD an
 | Backend  | Python 3.11+, FastAPI, SQLAlchemy 2 (async), asyncpg   |
 | Database | PostgreSQL (Supabase), Alembic migrations              |
 | Worker   | APScheduler (AsyncIOScheduler), httpx                  |
-| Frontend | React 18, Vite, Recharts, Leaflet.js                   |
-| Data     | NVD REST API v2, MITRE CTI (GitHub)                    |
+| Frontend | React 19, Vite, react-router-dom (no chart or map libraries — all SVG) |
+| Data     | NVD REST API v2, CISA KEV, FIRST EPSS, MITRE CTI (GitHub) |
 
 ## Architecture
 
 ```
-NVD API ─┐
-MITRE ───┼──▶  Background worker (APScheduler)  ──▶  PostgreSQL  ──▶  FastAPI  ──▶  Frontend
-         │     sync_cves / compute_sector_scores / sync_mitre
+NVD API ──┐
+CISA KEV ─┤
+FIRST EPSS┼──▶  Background worker (APScheduler)  ──▶  PostgreSQL  ──▶  FastAPI  ──▶  Frontend
+MITRE ────┘     sync_cves / enrich_cves / compute_sector_scores / sync_mitre
 ```
 
 The worker runs inside the FastAPI process (started in the lifespan handler):
 
 - **sync_cves** — every `SYNC_INTERVAL_HOURS` (default 4h). Incremental by `lastModStartDate`/`lastModEndDate`; full 90-day backfill on first run. Paginated (2000/page), chunked to NVD's 120-day cap, retried with exponential backoff, and recorded in `sync_log`.
-- **compute_sector_scores** — right after each CVE sync. Recomputes risk and writes a daily snapshot row per sector into `sector_scores` (the real time series behind `/api/trend`).
+- **enrich_cves** — right after each CVE sync, over all stored CVEs. Downloads the CISA KEV catalogue once and matches on CVE ID, then fetches EPSS in batches sized to the API's documented limits. KEV and EPSS are separate steps: either can fail, be logged, and leave existing values untouched without failing the sync.
+- **compute_sector_scores** — right after enrichment. Recomputes risk and writes a daily snapshot row per sector into `sector_scores` (the real time series behind `/api/trend`).
 - **sync_mitre** — weekly. Reloads MITRE ATT&CK for ICS into `mitre_techniques`.
 
 ## Configuration
@@ -43,6 +47,10 @@ All config is read from `backend/.env` (see `backend/.env.example`):
 | `ALLOWED_ORIGINS`    | Comma-separated CORS origins, e.g. `http://localhost:5173`         |
 | `SYNC_INTERVAL_HOURS`| CVE sync cadence in hours (default `4`)                            |
 | `DB_SSL_MODE`        | Database TLS mode (default `require`); see [Database TLS](#database-tls) |
+| `DB_POOL_SIZE`       | Connections kept open (default `5`)                                |
+| `DB_MAX_OVERFLOW`    | Extra connections allowed under load (default `2`)                 |
+| `DB_POOL_TIMEOUT`    | Seconds to wait for a free connection (default `30`)               |
+| `DB_POOL_RECYCLE`    | Seconds before a pooled connection is replaced (default `1800`)    |
 
 `backend/.env` is git-ignored. Copy `backend/.env.example` to `backend/.env` and fill in real values.
 
@@ -74,10 +82,27 @@ python -m uvicorn backend.main:app --reload --port 8000
 #### Running a sync manually
 
 ```bash
-python -m backend.sync            # CVEs + sector scores
+python -m backend.sync            # CVEs + KEV/EPSS enrichment + sector scores
+python -m backend.sync --enrich   # KEV + EPSS over all stored CVEs only
 python -m backend.sync --mitre    # MITRE techniques only
 python -m backend.sync --all      # everything
 ```
+
+`enrich_cves` runs after every `sync_cves`, over **all** stored CVEs rather than
+just the new ones: an old CVE can enter the KEV catalogue at any time, and EPSS
+scores change daily. KEV and EPSS are enriched in separate steps — a failure in
+either is logged and leaves the existing values alone, and neither can fail the
+NVD sync.
+
+### Tests
+
+```bash
+pip install -r backend/requirements-dev.txt
+python -m pytest -q
+```
+
+The suite runs against in-memory SQLite and makes no network calls (an autouse
+fixture blocks outbound HTTP).
 
 API will be live at `http://localhost:8000`
 
@@ -158,10 +183,12 @@ The frontend is a Vite SPA. All API calls go through `frontend/src/api.js`, whos
 
 | Endpoint                    | Description                                           |
 |-----------------------------|-------------------------------------------------------|
-| `GET /api/cves`             | All CVEs (last 90 days, ICS/SCADA keywords)           |
+| `GET /api/cves`             | CVE list: `sector`, `severity`, `kev`, `new`, `q`, `sort` (cvss/epss/published), `page`, `page_size`. Returns the rows, the total, and the count for every filter option given the other active filters. Called with no query parameters it returns the old plain array. |
 | `GET /api/cves/{sector}`    | CVEs filtered by sector (energy/water/finance/telecom)|
-| `GET /api/risk-scores`      | Composite risk score per sector                       |
-| `GET /api/mitre-techniques` | Top MITRE ATT&CK/ICS techniques per sector            |
+| `GET /api/risk-scores`      | Composite risk score per sector, plus its three parts (cvss, weight, frequency) on the same 0–10 scale, which add up to the total |
+| `GET /api/changes?hours=24` | New CVEs, how many are critical, how many newly in KEV, and sector scores that moved since the previous daily snapshot. Says so explicitly when there is no earlier snapshot to compare with. |
+| `GET /api/timeline?days=90` | Every CVE in the window as `{id, sector, cvss, severity, kev, published_at}` — light enough for the strips |
+| `GET /api/mitre-techniques` | Every live ICS technique, grouped into columns by tactic taken from `kill_chain_phases`. A technique can appear under several tactics; revoked and deprecated ones are skipped. |
 | `GET /api/stats`            | Summary stats + 7-day trend + severity counts         |
 | `GET /api/trend?days=30`    | Real historical sector risk time series (`sector_scores`) |
 | `GET /api/threat-actors`    | APT group locations, affiliated sectors, and CVEs     |
@@ -178,23 +205,42 @@ composite_score = (avg_cvss × 0.5) + (sector_weight × 10 × 0.3) + (normalized
 Sector weights: Energy=1.0 | Finance=0.9 | Water=0.85 | Telecom=0.7
 ```
 
-## Dashboard Panels
-
-- **Panel A** — Total CVE count, severity donut chart, THREAT LEVEL indicator (CRITICAL / HIGH / ELEVATED / NOMINAL)
-- **Panel B** — 7-day CVE trend bar chart with trend direction label (▲ INCREASING / — STABLE / ▼ DECREASING)
-- **Panel C** — Live CVE notification feed (● LIVE), sorted by CVSS, top 15 only
-- **Panel D** — Sector risk index bars + MITRE ATT&CK/ICS technique count
-- **Panel E** — World map: APT actor markers, animated attack arc overlays, sector filter buttons, live attack ticker
-- **Panel F** — Severity breakdown, count-up animation for critical CVEs, system status indicator
+`/api/risk-scores` returns the three terms alongside the total. They are already
+on the same 0–10 scale as the composite and are rounded so that they add up to
+it exactly; the formula itself is unchanged.
 
 ## Pages
 
-| Page           | Description                                                    |
-|----------------|----------------------------------------------------------------|
-| CVE Feed       | Full sortable/filterable CVE table, severity bar, CSV export   |
-| MITRE ATT&CK   | All ICS techniques grouped by sector with tactic badges        |
-| Sectors        | Per-sector deep dive: risk score, top threat CVE, CVE list     |
-| Reports        | Aggregate stats, radar chart, severity trends, export          |
+Five real routes, each with its own URL. The back button and a refresh both
+work everywhere, and the filters live in the address bar, so a link to what you
+are looking at is just the URL.
+
+| Route             | What it holds                                                                 |
+|-------------------|-------------------------------------------------------------------------------|
+| `/`               | The last 24 hours, sector scores, the dotted origin map, one 90-day strip per sector, the score breakdown, and the four CVEs to deal with first. Choosing a sector updates the map, strips, breakdown and table together. |
+| `/cves`           | The full list: search, filters that carry their own counts, sorting, paging, a detail panel beside the table with a real NVD link, and CSV export of the current filter |
+| `/sectors/:sector`| One sector: its strip, all of its CVEs, the score breakdown, and the groups known to target it |
+| `/techniques`     | Every live ICS technique in columns by tactic, searchable, each linking to its MITRE page |
+| `/reports`        | Severity split, the sector table, the last 7 days, and CSV, JSON and report export |
+
+## Design rules
+
+- Black, white and greys. **Orange `#f08a24` means one thing: the CVE is in the
+  CISA KEV catalogue** ("Used in attacks"). It is also the focus ring. Nothing
+  else is coloured.
+- No emoji, no decorative icons, no donuts, no glow, no gradients, no rounded cards.
+- Hanken Grotesk, self-hosted, with tabular numbers.
+- A sector with no CVEs shows "No data", never a score. A CVE with no EPSS
+  estimate shows "No estimate", never 0.
+- When nothing on a list is in KEV the row stays and says "None of these are
+  known to be used in attacks" — it is not hidden.
+- The map shows the attributed origins of known groups and says so:
+  "Reference data, not live traffic". There is no live traffic and no ticker.
+- When our own API is unreachable the app says "CyberSim cannot reach its
+  server. Showing the last loaded data." and keeps the last response on screen.
+  It does not blame NVD, and it never renders a figure the server did not send.
+- Works at 390px wide: the menu wraps, tables scroll in their own box, every
+  tap target is at least 44px, and the whole thing is keyboard usable.
 
 ## Resilience & Data Quality
 
@@ -204,12 +250,15 @@ Sector weights: Energy=1.0 | Finance=0.9 | Water=0.85 | Telecom=0.7
 - **Never crashes the app**: a failed sync is logged, recorded in `sync_log`, and exits cleanly
 - **Audit trail**: one `sync_log` row per run (`success` / `partial` / `failed`) with fetched/inserted/updated counts; surfaced via `/api/sync-status` and `/api/health`
 - **Frontend retry**: each API call retries twice (2s / 4s delay) and preserves the last successful response on failure
+- **Enrichment never destroys data**: an empty KEV catalogue is treated as a failed download rather than "nothing is exploited", and only EPSS values actually returned are written
+- **No invented figures**: where a response is missing the page says so ("Could not load …") instead of rendering zeros; the 7-day trend shows the real counts, including zero days
+- **Bounded connection pool**: Supabase's session-mode pooler caps total client connections, so the pool is bounded well below it (`DB_POOL_SIZE`, `DB_MAX_OVERFLOW`) to leave room for migrations, manual syncs and a second instance
 
 ## Database Schema
 
 | Table              | Purpose                                                              |
 |--------------------|----------------------------------------------------------------------|
-| `cves`             | One row per CVE (description, CVSS, severity, sector, risk score)    |
+| `cves`             | One row per CVE (description, CVSS, severity, sector, risk score, `kev`, `kev_date_added`, `epss`, `epss_percentile`, `enriched_at`) |
 | `sector_scores`    | Daily snapshot per sector — the real risk-score time series          |
 | `mitre_techniques` | MITRE ATT&CK for ICS techniques, classified by sector                |
 | `sync_log`         | One row per sync run for observability                               |
@@ -219,7 +268,11 @@ Migrations are managed with Alembic (`backend/alembic/`). Apply with `alembic up
 ## Data Sources
 
 - **NVD API v2**: `https://services.nvd.nist.gov/rest/json/cves/2.0`
+- **CISA KEV**: `https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json` — one download per run, matched on CVE ID
+- **FIRST EPSS**: `https://api.first.org/data/v1/epss` — IDs are batched to stay inside the documented 2000-character limit on the `cve` parameter, with retry and backoff per batch. No EPSS value is stored as `NULL` and shown as "No estimate", never as 0.
 - **MITRE ATT&CK for ICS**: `https://github.com/mitre/cti` (ICS attack bundle)
+
+All four are credited in the dashboard footer.
 
 ## Notes
 

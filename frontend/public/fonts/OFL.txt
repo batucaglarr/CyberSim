@@ -1,0 +1,14 @@
+Hanken Grotesk is used here under the SIL Open Font License, Version 1.1.
+
+Copyright (c) Alfredo Marco Pradil.
+
+The two .woff2 files in this directory are the latin and latin-ext subsets of
+the variable font (weight 400-800), as served by Google Fonts. They are bundled
+so the dashboard renders identically offline and makes no request to a font CDN.
+
+The full licence text is at https://openfontlicense.org/ and the font's source
+is at https://github.com/marcologous/Hanken-Grotesk.
+
+Under the OFL this font may be used, studied, modified and redistributed freely
+as long as it is not sold by itself, any modified version is renamed, and this
+notice is kept with the files.
