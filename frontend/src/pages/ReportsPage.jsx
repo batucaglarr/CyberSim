@@ -282,21 +282,28 @@ export default function ReportsPage() {
               <tbody>
                 {Object.entries(r).map(([sector, d]) => {
                   const col = SECTOR_COLOR[sector] || '#666';
+                  const noData = d.risk_score == null;   // zero-data sector
                   return (
                     <tr key={sector} className="table-row">
                       <td><span style={{ color: col, fontWeight: 700 }}>{sector}</span></td>
-                      <td style={{ color: col, fontWeight: 700, fontSize: 14 }}>{d.risk_score?.toFixed(1)}</td>
+                      <td style={{ color: noData ? '#555' : col, fontWeight: 700, fontSize: noData ? 11 : 14 }}>
+                        {noData ? 'NO DATA' : d.risk_score.toFixed(1)}
+                      </td>
                       <td>
-                        <span className="sev-badge" style={{ background: `${SEV_COLOR[d.severity]}22`, color: SEV_COLOR[d.severity] || '#aaa' }}>
-                          {d.severity}
-                        </span>
+                        {noData ? (
+                          <span style={{ color: '#555', fontSize: 10 }}>—</span>
+                        ) : (
+                          <span className="sev-badge" style={{ background: `${SEV_COLOR[d.severity]}22`, color: SEV_COLOR[d.severity] || '#aaa' }}>
+                            {d.severity}
+                          </span>
+                        )}
                       </td>
                       <td style={{ color: '#aaa' }}>{d.cve_count}</td>
-                      <td style={{ color: '#aaa' }}>{d.avg_cvss?.toFixed(2)}</td>
+                      <td style={{ color: '#aaa' }}>{noData ? '—' : d.avg_cvss?.toFixed(2)}</td>
                       <td>
                         <div style={{ background: '#222', height: 6, width: '100%' }}>
                           <div style={{
-                            height: 6, width: `${Math.min((d.risk_score / 10) * 100, 100)}%`,
+                            height: 6, width: noData ? '0%' : `${Math.min((d.risk_score / 10) * 100, 100)}%`,
                             background: col, transition: 'width 0.5s',
                           }} />
                         </div>

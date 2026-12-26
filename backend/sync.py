@@ -138,6 +138,8 @@ async def _upsert_cves(session: AsyncSession, records: list[dict]) -> None:
             "published_at": r["published_at"],
             "last_modified": r["last_modified"],
             "matched_keyword": r["matched_keyword"],
+            "cpe_vendor": r.get("cpe_vendor"),
+            "cpe_product": r.get("cpe_product"),
         }
         for r in records
     ]
@@ -153,6 +155,8 @@ async def _upsert_cves(session: AsyncSession, records: list[dict]) -> None:
             "published_at": stmt.excluded.published_at,
             "last_modified": stmt.excluded.last_modified,
             "matched_keyword": stmt.excluded.matched_keyword,
+            "cpe_vendor": stmt.excluded.cpe_vendor,
+            "cpe_product": stmt.excluded.cpe_product,
             "updated_at": func.now(),
         },
     )
@@ -241,7 +245,8 @@ async def compute_sector_scores() -> dict:
                     "risk_score": d["risk_score"],
                     "cve_count": d["cve_count"],
                     "critical_count": d["critical_count"],
-                    "avg_cvss": round(d["avg_cvss"], 1),
+                    # None for zero-data sectors — stored as NULL, never 0.
+                    "avg_cvss": round(d["avg_cvss"], 1) if d["avg_cvss"] is not None else None,
                 }
                 for sector, d in scores.items()
             ]

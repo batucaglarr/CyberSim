@@ -357,8 +357,14 @@ async def summary(session: AsyncSession = Depends(get_session)):
     total_critical = sum(1 for c in cves if c.get("severity") == "CRITICAL")
     num_sectors = len(SECTOR_KEYWORDS)
 
-    top_sector_name = max(risk, key=lambda s: risk[s]["risk_score"])
-    top_sector_data = risk[top_sector_name]
+    # Only sectors with data (non-null risk_score) can be the top threat.
+    scored_sectors = {s: d for s, d in risk.items() if d.get("risk_score") is not None}
+    if scored_sectors:
+        top_sector_name = max(scored_sectors, key=lambda s: scored_sectors[s]["risk_score"])
+        top_sector_data = scored_sectors[top_sector_name]
+    else:
+        top_sector_name = None
+        top_sector_data = {"risk_score": None}
 
     sector_cves = [c for c in cves if c["sector"] == top_sector_name]
     top_cve_id = max(sector_cves, key=lambda c: c["cvss"])["id"] if sector_cves else "N/A"
@@ -369,7 +375,10 @@ async def summary(session: AsyncSession = Depends(get_session)):
     last_half_avg = sum(day_values[-3:]) / 3 if day_values else 0
     trend_direction = "increasing" if last_half_avg > first_half_avg else "decreasing"
 
-    sectors_at_risk = [s for s, d in risk.items() if d["risk_score"] >= 6.0]
+    sectors_at_risk = [
+        s for s, d in risk.items()
+        if d["risk_score"] is not None and d["risk_score"] >= 6.0
+    ]
 
     return {
         "headline": f"{total_critical} critical CVEs detected across {num_sectors} sectors",

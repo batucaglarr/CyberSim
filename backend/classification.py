@@ -39,6 +39,72 @@ SPECIFIC_WEIGHT = 1.0
 # first). Used only as a last resort after the specificity tie-break.
 _SECTOR_ORDER = ["Energy", "Finance", "Water", "Telecom"]
 
+# ─── CPE vendor / product classification ─────────────────────────
+# A CPE vendor from the NVD `configurations` block is a far stronger signal than
+# a description keyword, so it is checked first and outranks keyword matching.
+#
+# Vendors that sell cleanly into a single critical-infrastructure sector. Keys
+# are normalized CPE vendor tokens (lowercase, underscored) as they appear in
+# cpe:2.3:a:<vendor>:<product>:...
+VENDOR_SECTOR = {
+    # Energy — power-grid / protection specific
+    "hitachi_energy": "Energy",
+    "schweitzer": "Energy",
+    "schweitzer_engineering_laboratories": "Energy",
+    # Telecom / network infrastructure (carriers, VoIP, network security)
+    "cisco": "Telecom", "nokia": "Telecom", "ericsson": "Telecom",
+    "juniper": "Telecom", "juniper_networks": "Telecom",
+    "huawei": "Telecom", "zte": "Telecom",
+    "ribbon": "Telecom", "ribbon_communications": "Telecom",
+    "mitel": "Telecom", "avaya": "Telecom",
+    "sangoma": "Telecom", "asterisk": "Telecom", "digium": "Telecom",
+    "freeswitch": "Telecom", "signalwire": "Telecom",   # VoIP softswitch (from diagnosis)
+    "paloaltonetworks": "Telecom", "palo_alto_networks": "Telecom",
+    "pfsense": "Telecom", "netgate": "Telecom", "fortinet": "Telecom",  # firewalls (from diagnosis)
+    # Finance — core banking / payments
+    "temenos": "Finance", "finastra": "Finance", "fis": "Finance",
+    "fiserv": "Finance", "jack_henry": "Finance", "swift": "Finance",
+    "flexcube": "Finance",
+    # Water — water-infrastructure specific
+    "ovarro": "Water", "mueller": "Water", "mueller_water_products": "Water",
+    "badger_meter": "Water",
+}
+
+# Vendors that genuinely sell into more than one sector (e.g. the big ICS/OT
+# automation houses serve both Energy and Water). We do NOT split them
+# arbitrarily — the candidate set is resolved by product name / description, and
+# the CVE is left unclassified if neither resolves it.
+AMBIGUOUS_VENDOR_SECTORS = {
+    "siemens": {"Energy", "Water"},
+    "schneider_electric": {"Energy", "Water"},
+    "rockwell_automation": {"Energy", "Water"},
+    "abb": {"Energy", "Water"},
+    "ge": {"Energy", "Water"}, "general_electric": {"Energy", "Water"},
+    "emerson": {"Energy", "Water"}, "honeywell": {"Energy", "Water"},
+    "yokogawa": {"Energy", "Water"}, "mitsubishi_electric": {"Energy", "Water"},
+    "omron": {"Energy", "Water"}, "eaton": {"Energy", "Water"},
+    "phoenix_contact": {"Energy", "Water"}, "wago": {"Energy", "Water"},
+    "beckhoff": {"Energy", "Water"}, "codesys": {"Energy", "Water"},
+    "moxa": {"Energy", "Water"}, "advantech": {"Energy", "Water"},
+    "delta_electronics": {"Energy", "Water"},
+    # multi-utility metering (electric / gas / water)
+    "sensus": {"Energy", "Water"}, "itron": {"Energy", "Water"},
+    "trimble": {"Energy", "Water"},
+}
+
+# Product-name substrings → sector. Used to (a) disambiguate ambiguous vendors
+# and (b) recover sector-relevant products from otherwise generic vendors such
+# as Oracle (e.g. communications_billing_and_revenue_management → Telecom).
+PRODUCT_SECTOR_TERMS = {
+    "Energy": ["scada", "power", "grid", "substation", "energy", "electric",
+               "distribution_management", "derms", "relay"],
+    "Water": ["water", "wastewater", "wwtp", "sewage", "desalination", "hydro"],
+    "Telecom": ["telecom", "voip", "sip", "pbx", "softswitch", "session_border",
+                "billing_and_revenue", "charging", "lte", "5g", "router"],
+    "Finance": ["bank", "payment", "financial", "flexcube", "trading",
+                "core_banking", "brokerage"],
+}
+
 NVD_KEYWORDS = [
     "SCADA", "ICS", "industrial control system",
     "power grid", "water treatment", "financial system", "telecom",
@@ -71,24 +137,23 @@ def _score_sectors(text: str) -> dict[str, dict]:
     return result
 
 
-def classify(text: str) -> tuple[str | None, str | None]:
-    """Assign the single best-scoring sector for a description.
+def _keyword_classify(
+    text: str, restrict: set[str] | None = None
+) -> tuple[str | None, str | None]:
+    """Best-scoring sector from description keywords (specificity-weighted).
 
-    Scored match: each sector accrues points from its matched keywords (specific
-    keywords worth more than broad cross-sector terms like "ics"/"industrial
-    control"). The highest-scoring sector wins; ties go to the sector with the
-    more specific keyword, then to a fixed criticality order. A description that
-    matches nothing stays unclassified (None) rather than defaulting to Energy.
-
-    Returns (sector, matched_keyword).
+    When `restrict` is given, only those sectors are considered — used to
+    disambiguate an ambiguous vendor among its candidate sectors.
+    Returns (sector, matched_keyword) or (None, None).
     """
     scored = _score_sectors(text)
+    if restrict is not None:
+        scored = {s: info for s, info in scored.items() if s in restrict}
     if not scored:
         return None, None
 
     def sort_key(item: tuple[str, dict]):
         sector, info = item
-        # higher score, then more specific best keyword, then fixed order
         return (
             info["score"],
             _kw_weight(info["best"]),
@@ -100,12 +165,90 @@ def classify(text: str) -> tuple[str | None, str | None]:
     return winner, info["best"].strip()
 
 
+def _product_sector(
+    product: str, restrict: set[str] | None = None
+) -> tuple[str | None, str | None]:
+    """Match a CPE product string against PRODUCT_SECTOR_TERMS.
+
+    When `restrict` is given, only those sectors are candidates. Returns the
+    single matching sector, or None if zero or more-than-one sector matches
+    (ambiguous product → leave for the next layer / unclassified).
+    """
+    prod = product.lower()
+    hits: dict[str, str] = {}
+    for sector, terms in PRODUCT_SECTOR_TERMS.items():
+        if restrict is not None and sector not in restrict:
+            continue
+        for term in terms:
+            if term in prod:
+                hits[sector] = term
+                break
+    if len(hits) == 1:
+        sector, term = next(iter(hits.items()))
+        return sector, term
+    return None, None
+
+
+def classify(
+    text: str, vendor: str | None = None, product: str | None = None
+) -> tuple[str | None, str | None, str | None]:
+    """Assign the single best sector for a CVE.
+
+    Priority:
+      1. CPE vendor — the strongest signal, outranks any keyword.
+         * unambiguous vendor → its sector (source "vendor")
+         * ambiguous vendor (multi-sector) → resolve among candidates by product
+           name, then by description terms; unresolved stays unclassified (never
+           guessed) (source "vendor")
+      2. CPE product term for an otherwise-generic vendor (source "product")
+      3. Description keyword scoring (source "keyword")
+      4. Otherwise unclassified.
+
+    Returns (sector, matched_token, source) where source ∈
+    {"vendor", "product", "keyword"} or (None, None, None).
+    """
+    text = text or ""
+    vendor_l = (vendor or "").lower().strip()
+    product_l = (product or "").lower().strip()
+
+    # 1. Vendor signal — strongest.
+    if vendor_l:
+        if vendor_l in VENDOR_SECTOR:
+            return VENDOR_SECTOR[vendor_l], vendor_l, "vendor"
+        if vendor_l in AMBIGUOUS_VENDOR_SECTORS:
+            candidates = AMBIGUOUS_VENDOR_SECTORS[vendor_l]
+            # (a) product disambiguation within candidates
+            if product_l:
+                sector, term = _product_sector(product_l, restrict=candidates)
+                if sector:
+                    return sector, f"{vendor_l}:{term}", "vendor"
+            # (b) description disambiguation within candidates
+            sector, kw = _keyword_classify(text, restrict=candidates)
+            if sector:
+                return sector, f"{vendor_l}:{kw}", "vendor"
+            # ambiguous and unresolved → honest unclassified
+            return None, None, None
+
+    # 2. Product-level term (generic vendor like Oracle, or no vendor mapping).
+    if product_l:
+        sector, term = _product_sector(product_l)
+        if sector:
+            return sector, (f"{vendor_l}:{term}" if vendor_l else term), "product"
+
+    # 3. Description keyword scoring.
+    sector, kw = _keyword_classify(text)
+    if sector:
+        return sector, kw, "keyword"
+
+    return None, None, None
+
+
 def detect_sector(text: str) -> str | None:
     return classify(text)[0]
 
 
 def detect_matched_keyword(text: str) -> str | None:
-    """Return the keyword that won classification for this description, if any."""
+    """Return the token that won classification for this description, if any."""
     return classify(text)[1]
 
 
@@ -201,6 +344,21 @@ def compute_risk_scores(cves: list[dict]) -> dict:
     for sector in SECTOR_KEYWORDS:
         n = counts[sector]
         scored_n = scored_counts[sector]
+
+        # Zero-data sector: no CVEs in the window at all. Do NOT emit a computed
+        # (weight-only) risk score — that would fabricate risk from nothing.
+        # Return nulls so the API/dashboard can honestly render "NO DATA".
+        if n == 0:
+            results[sector] = {
+                "sector": sector,
+                "risk_score": None,
+                "cve_count": 0,
+                "avg_cvss": None,
+                "severity": None,
+                "critical_count": 0,
+            }
+            continue
+
         avg_cvss = (score_sums[sector] / scored_n) if scored_n else 0.0
         norm_freq = n / max_count
         w = SECTOR_WEIGHTS[sector]

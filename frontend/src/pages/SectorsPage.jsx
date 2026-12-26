@@ -41,6 +41,7 @@ export default function SectorsPage() {
 
   const sectorRisk     = riskData[selected] ?? {};
   const sectorMitre    = mitreData[selected] ?? [];
+  const noData         = sectorRisk.risk_score == null;   // zero-data sector
   const avgCvss        = sectorRisk.avg_cvss ?? 0;
   const riskScore      = sectorRisk.risk_score ?? 0;
   const col            = SECTOR_COLOR[selected];
@@ -110,9 +111,9 @@ export default function SectorsPage() {
         <>
           {/* Stat cards row */}
           <div style={{ display: 'flex', gap: 1, background: '#111', marginBottom: 1 }}>
-            <StatCard label="Risk Score"  value={riskScore.toFixed(1)} sub={riskLabel(riskScore)} color={col} />
+            <StatCard label="Risk Score"  value={noData ? 'NO DATA' : riskScore.toFixed(1)} sub={noData ? 'no CVEs in window' : riskLabel(riskScore)} color={noData ? '#555' : col} />
             <StatCard label="CVEs Found"  value={sectorCves.length}    sub="last 90 days" />
-            <StatCard label="Avg CVSS"    value={avgCvss.toFixed(1)}   sub="base score" color={avgCvss >= 7 ? '#cc4444' : '#ff8800'} />
+            <StatCard label="Avg CVSS"    value={noData ? '—' : avgCvss.toFixed(1)}   sub="base score" color={noData ? '#555' : (avgCvss >= 7 ? '#cc4444' : '#ff8800')} />
             <StatCard label="Critical"    value={criticalCount}        sub="severity" color="#cc4444" />
             <StatCard label="MITRE TTPs"  value={sectorMitre.length}   sub="techniques mapped" color={col} />
           </div>

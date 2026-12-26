@@ -103,6 +103,34 @@ async def _paginate(client: httpx.AsyncClient, base_params: dict) -> list[dict]:
     return items
 
 
+def _primary_cpe(cve: dict) -> tuple[str | None, str | None]:
+    """Extract the primary (vendor, product) from the CVE's `configurations`.
+
+    Walks configurations → nodes → cpeMatch and parses criteria of the form
+    cpe:2.3:<part>:<vendor>:<product>:... Prefers the first *vulnerable*
+    application ("a") match, then any vulnerable match, then the first match of
+    any kind. Returns (None, None) when the CVE carries no CPE data.
+    """
+    matches: list[tuple[str, str, str, bool]] = []
+    for conf in cve.get("configurations", []):
+        for node in conf.get("nodes", []):
+            for m in node.get("cpeMatch", []):
+                parts = m.get("criteria", "").split(":")
+                if len(parts) > 4:
+                    matches.append(
+                        (parts[2], parts[3], parts[4], bool(m.get("vulnerable", False)))
+                    )
+    if not matches:
+        return None, None
+    for part, vendor, product, vuln in matches:
+        if vuln and part == "a":
+            return vendor, product
+    for part, vendor, product, vuln in matches:
+        if vuln:
+            return vendor, product
+    return matches[0][1], matches[0][2]
+
+
 def build_record(item: dict) -> dict:
     """Map one raw NVD vulnerability item to our normalized CVE record."""
     cve = item.get("cve", {})
@@ -113,7 +141,9 @@ def build_record(item: dict) -> dict:
     # the item root — passing the whole item here was the original reason every
     # score came back empty.
     score = cvss_score(cve)
-    sector, matched_keyword = classify(desc)
+    cpe_vendor, cpe_product = _primary_cpe(cve)
+    # CPE vendor/product is a stronger signal than any description keyword.
+    sector, matched_keyword, _source = classify(desc, cpe_vendor, cpe_product)
     return {
         "cve_id": cve_id,
         "description": desc[:300],
@@ -121,6 +151,8 @@ def build_record(item: dict) -> dict:
         "severity": severity_label(score),
         "sector": sector,
         "matched_keyword": matched_keyword,
+        "cpe_vendor": cpe_vendor,
+        "cpe_product": cpe_product,
         "published_at": _parse_dt(cve.get("published")),
         "last_modified": _parse_dt(cve.get("lastModified")),
     }

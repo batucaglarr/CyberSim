@@ -97,25 +97,41 @@ export default function PanelB({ stats, risk, loading }) {
         <div className="sector-boxes" style={{ flex: 1 }}>
           {SECTOR_ORDER.map(sector => {
             const d = riskData[sector] ?? {};
+            // Zero-data sector: backend returns null risk_score — show NO DATA
+            // rather than a fabricated 0.0.
+            const noData = d.risk_score == null;
             const score = d.risk_score ?? 0;
-            const col = riskColor(score);
+            const col = noData ? '#555' : riskColor(score);
             return (
               <div key={sector} className="sector-box">
                 <div className="sector-box-name" style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
                   {sector}
-                  {score >= 7 && (
+                  {!noData && score >= 7 && (
                     <span className="blink" style={{
                       width: 6, height: 6, borderRadius: '50%',
                       background: '#ff8800', display: 'inline-block', flexShrink: 0,
                     }} />
                   )}
                 </div>
-                <div className="sector-box-score" style={{ color: col }}>{score.toFixed(1)}</div>
-                <div className="sector-box-sev" style={{ color: col }}>{d.severity ?? '—'}</div>
-                <div className="mini-bar-wrap">
-                  <div className="mini-bar-fill" style={{ width: `${Math.min(score * 10, 100)}%`, background: col }} />
-                </div>
-                <div className="sector-box-count">{d.cve_count ?? 0} CVEs</div>
+                {noData ? (
+                  <>
+                    <div className="sector-box-score" style={{ color: col, fontSize: 13 }}>NO DATA</div>
+                    <div className="sector-box-sev" style={{ color: col }}>—</div>
+                    <div className="mini-bar-wrap">
+                      <div className="mini-bar-fill" style={{ width: '0%' }} />
+                    </div>
+                    <div className="sector-box-count">0 CVEs</div>
+                  </>
+                ) : (
+                  <>
+                    <div className="sector-box-score" style={{ color: col }}>{score.toFixed(1)}</div>
+                    <div className="sector-box-sev" style={{ color: col }}>{d.severity ?? '—'}</div>
+                    <div className="mini-bar-wrap">
+                      <div className="mini-bar-fill" style={{ width: `${Math.min(score * 10, 100)}%`, background: col }} />
+                    </div>
+                    <div className="sector-box-count">{d.cve_count ?? 0} CVEs</div>
+                  </>
+                )}
               </div>
             );
           })}

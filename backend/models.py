@@ -34,6 +34,8 @@ class CVE(Base):
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_modified: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     matched_keyword: Mapped[str | None] = mapped_column(Text)
+    cpe_vendor: Mapped[str | None] = mapped_column(Text)        # primary CPE vendor
+    cpe_product: Mapped[str | None] = mapped_column(Text)       # primary CPE product
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
@@ -44,6 +46,7 @@ class CVE(Base):
     __table_args__ = (
         Index("ix_cves_sector", "sector"),
         Index("ix_cves_severity", "severity"),
+        Index("ix_cves_cpe_vendor", "cpe_vendor"),
         Index("ix_cves_published_at", published_at.desc()),
         Index("ix_cves_risk_score", risk_score.desc()),
     )

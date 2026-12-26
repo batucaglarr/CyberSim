@@ -12,6 +12,7 @@ export default function PanelD({ risk, mitre, loading }) {
   );
 
   const riskData = risk ?? {};
+  // Zero-data sectors (null risk_score) are excluded from the scale.
   const maxScore = Math.max(...Object.values(riskData).map(r => r?.risk_score ?? 0), 1);
 
   const allMitre = Object.entries(mitre ?? {}).flatMap(([sector, items]) =>
@@ -30,6 +31,7 @@ export default function PanelD({ risk, mitre, loading }) {
       {/* Sector risk index */}
       <div style={{ fontSize: 9, color: '#444', letterSpacing: '0.1em', marginBottom: 2 }}>RISK INDEX</div>
       {Object.entries(riskData).map(([sector, d]) => {
+        const noData = d?.risk_score == null;
         const score = d?.risk_score ?? 0;
         const col = SECTOR_COLORS[sector] || '#666';
         return (
@@ -42,11 +44,15 @@ export default function PanelD({ risk, mitre, loading }) {
             </div>
             <div className="sector-bar-wrap">
               <div className="sector-bar-fill" style={{
-                width: `${Math.round((score / maxScore) * 100)}%`,
+                width: noData ? '0%' : `${Math.round((score / maxScore) * 100)}%`,
                 background: col,
               }} />
             </div>
-            <div className="sector-count" style={{ color: col }}>{score.toFixed(1)}</div>
+            {noData ? (
+              <div className="sector-count" style={{ color: '#555', fontSize: 9 }}>NO DATA</div>
+            ) : (
+              <div className="sector-count" style={{ color: col }}>{score.toFixed(1)}</div>
+            )}
           </div>
         );
       })}
