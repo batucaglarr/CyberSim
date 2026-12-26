@@ -429,3 +429,38 @@ class TestCvssSource:
         r = await client.get("/api/cves?q=CVE-2026-99998&page_size=1")
         item = r.json()["items"][0]
         assert item["cvss"] is None and item["cvss_source"] is None
+
+
+class TestSectorColumnAgreesWithTheFilter:
+    """A CVE a CISA advisory classified has no keyword or CPE match, so the
+    stored column is NULL. The list must still show the sectors it is in,
+    or it would read 'Unclassified' while the sector filter returns it."""
+
+    @pytest.mark.asyncio
+    async def test_a_cisa_only_cve_is_not_shown_as_unclassified(
+            self, client, seeded):
+        from backend.models import CVE, CveSector
+        async with seeded() as s:
+            s.add(CVE(cve_id="CVE-2026-77777", description="Advisory only.",
+                      cvss_score=9.9, cvss_source="nvd", severity="CRITICAL",
+                      sector=None))
+            await s.commit()
+            for sector in ("Energy", "Water"):
+                s.add(CveSector(cve_id="CVE-2026-77777", sector=sector,
+                                source="cisa", evidence="ICSA-26-351-09",
+                                advisory_id="ICSA-26-351-09",
+                                advisory_url="https://www.cisa.gov/x"))
+            await s.commit()
+
+        r = await client.get("/api/cves?q=CVE-2026-77777&page_size=1")
+        item = r.json()["items"][0]
+        assert item["sector"] is None                      # stored column
+        assert [x["sector"] for x in item["sectors"]] == ["Energy", "Water"]
+
+        # ...and the sector filter agrees that it belongs there.
+        listed = await client.get("/api/cves?sector=Water&page_size=500")
+        assert "CVE-2026-77777" in [i["id"] for i in listed.json()["items"]]
+
+        # ...and it is not counted as unclassified.
+        unclassified = await client.get("/api/cves?sector=Unclassified&page_size=500")
+        assert "CVE-2026-77777" not in [i["id"] for i in unclassified.json()["items"]]

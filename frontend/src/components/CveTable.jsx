@@ -101,7 +101,17 @@ export default function CveTable({
               )}
               {show('weakness') && <td>{weakness(row)}</td>}
               {show('epss') && <td>{fmtEpss(row.epss)}</td>}
-              {show('sector') && <td>{row.sector ?? 'Unclassified'}</td>}
+              {/* Resolved memberships, not the single stored column: a CVE
+                  a CISA advisory classified has no keyword or CPE match, and
+                  would otherwise read "Unclassified" here while the detail
+                  panel and the sector filter both place it in a sector. */}
+              {show('sector') && (
+                <td>
+                  {row.sectors?.length
+                    ? row.sectors.map(s => s.sector).join(', ')
+                    : (row.sector ?? 'Unclassified')}
+                </td>
+              )}
               {show('published') && <td>{dayMonth(row.published)}</td>}
             </tr>
           ))}
