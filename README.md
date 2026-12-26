@@ -133,6 +133,27 @@ The database connection requires TLS explicitly rather than relying on driver ne
 
 The default is `require`: the connection is always encrypted, but the server certificate is **not** verified. **`verify-full`** (verify the full chain against Supabase's CA bundle *and* match the hostname) is the hardened option — it defeats man-in-the-middle attacks that `require` does not. It is **not enabled yet** because it needs Supabase's CA certificate bundle shipped with the deploy and the connection host to match the certificate's name; the connection currently goes through the Supabase pooler host, so this needs verification before flipping it on. Because `DB_SSL_MODE` is read from the environment, tightening to `verify-full` later is a config change, not a code change (point `_build_ssl()` at the CA bundle via the context if your Python trust store does not already include it).
 
+## Frontend Deployment (Vercel)
+
+The frontend is a Vite SPA. All API calls go through `frontend/src/api.js`, whose base URL is read from `VITE_API_URL` at build time (falling back to `http://localhost:8000` for local dev). `frontend/vercel.json` adds SPA rewrites so client-side routes (`/cve-feed`, `/mitre`, …) don't 404 on refresh.
+
+**Vercel project settings:**
+
+| Setting           | Value              |
+|-------------------|--------------------|
+| Root directory    | `frontend`         |
+| Build command     | `npm run build`    |
+| Output directory  | `dist`             |
+| Install command   | `npm install`      |
+
+**Environment variable Vercel needs:**
+
+| Variable       | Value                                                        |
+|----------------|--------------------------------------------------------------|
+| `VITE_API_URL` | `https://cybersim-production-c5f67404.up.railway.app` (no trailing slash) |
+
+`VITE_API_URL` is baked in at build time, so set it before building and redeploy after changing it. Copy `frontend/.env.example` to `frontend/.env` for local overrides (git-ignored). If the backend is unreachable, the dashboard shows the offline banner and keeps the last successful data rather than going blank.
+
 ## API Reference
 
 | Endpoint                    | Description                                           |

@@ -1,25 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
+import { apiFetch } from './api';
 
-const BASE = 'http://localhost:8000';
 const REFRESH_MS = 60_000;
-const RETRY_DELAYS = [2000, 4000]; // 2 retry attempts after initial failure
-
-async function fetchWithRetry(url) {
-  let lastErr;
-  for (let attempt = 0; attempt <= RETRY_DELAYS.length; attempt++) {
-    try {
-      const res = await fetch(url);
-      if (!res.ok) throw new Error(res.status);
-      return await res.json();
-    } catch (err) {
-      lastErr = err;
-      if (attempt < RETRY_DELAYS.length) {
-        await new Promise(r => setTimeout(r, RETRY_DELAYS[attempt]));
-      }
-    }
-  }
-  throw lastErr;
-}
 
 function useFetch(path) {
   const [data, setData] = useState(null);
@@ -29,7 +11,7 @@ function useFetch(path) {
 
   const fetch_ = useCallback(async () => {
     try {
-      const result = await fetchWithRetry(`${BASE}${path}`);
+      const result = await apiFetch(path);
       prevData.current = result;
       setData(result);
       setError(false);
