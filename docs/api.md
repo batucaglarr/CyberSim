@@ -52,7 +52,13 @@ The real historical sector risk time series, read from the daily `sector_scores`
 |-----------|------|---------|-------|
 | `days` | int | `90` | 1 to 365 |
 
-Every CVE in the window as `{id, sector, cvss, severity, kev, published_at}`. Trimmed to what the 90-day strips need.
+Every CVE in the window as `{id, sector, sectors, cvss, severity, kev, published_at}`. Trimmed to what the 90-day strips need.
+
+`sectors` is the resolved list of sector names, by the same rule the CVE list's sector filter uses: the memberships in `cve_sectors`, falling back to the stored column only for a CVE that has none. A CVE in several sectors appears once in the response and is drawn on each of their strips. Group and filter on this.
+
+`sector` is the single stored column, kept for older readers. It is `null` for every CVE that only a CISA advisory classifies, so anything that groups on it silently loses those CVEs.
+
+A sector's strip and that sector's list hold the same CVEs, with one difference by design: the strip is a window and the list is not. A CVE published before the window, or with no publication date at all, is in the list and not on the strip.
 
 ### `GET /api/changes`
 

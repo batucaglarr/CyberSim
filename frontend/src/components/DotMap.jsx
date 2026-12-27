@@ -1,13 +1,27 @@
 import { COUNTRY_DOTS, LAND, MAP_VIEWBOX } from '../data/mapDots';
 
-/* Where each origin country sits on the map, and which way its label runs.
- * Taken from the design's leader lines. `anchor` is the SVG text-anchor, so a
- * label on the left of its country reads away from the coastline. */
+/* Where each leader line starts, and where its label sits.
+ *
+ * `x, y` is a point on the country itself; `tx, ty` is the first baseline of
+ * its label, and `anchor` is the SVG text-anchor, so a label to the left of
+ * its country reads away from the coastline.
+ *
+ * Every label is placed clear of the lit dots, and clear of the bounding box
+ * of every lit country, so a name never reads as sitting on a country. The
+ * Russia label used to start at (640, 20): one line fitted above the dots and
+ * the second landed in the middle of them, white on white, which is the one
+ * place the knockout cannot rescue. It moves to the empty corner east of
+ * Siberia, with its leader line starting further east to keep the line short.
+ * Korea's label moves off the right edge, where "Lazarus Group" ran past the
+ * 1000-unit viewBox and was clipped.
+ *
+ * Worst case is two groups per country, each name up to 13 characters, which
+ * is a 130x45 box at this size. Check any new position against that box. */
 const ORIGINS = {
-  RU: { x: 600, y: 60, tx: 640, ty: 20, anchor: 'start' },
+  RU: { x: 795, y: 50, tx: 866, ty: 34, anchor: 'start' },
   CN: { x: 772, y: 143, tx: 750, ty: 232, anchor: 'middle' },
   IR: { x: 631, y: 126, tx: 600, ty: 200, anchor: 'end' },
-  KP: { x: 815, y: 115, tx: 880, ty: 92, anchor: 'start' },
+  KP: { x: 815, y: 115, tx: 830, ty: 142, anchor: 'start' },
 };
 
 const LABEL_LINE_HEIGHT = 21;

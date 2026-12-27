@@ -7,7 +7,7 @@ import SectorStrip, { StripAxis } from '../components/SectorStrip';
 import { monthMarks } from '../lib/strip';
 import { Loading } from '../components/Chrome';
 import { useEndpoint } from '../useApi';
-import { SECTORS, plural, score as fmtScore } from '../lib/format';
+import { SECTORS, plural, score as fmtScore, sectorNames } from '../lib/format';
 
 const LANES = [...SECTORS, 'Unclassified'];
 
@@ -41,11 +41,38 @@ export default function Overview() {
   };
 
   const items = useMemo(() => timeline.data?.items ?? [], [timeline.data]);
+
+  /* A CVE is drawn on every strip it belongs to. Grouping on the single
+   * stored column put the ones only a CISA advisory classifies nowhere, which
+   * left the Water strip empty beside a Water list with rows in it. */
   const byLane = useMemo(() => {
     const groups = Object.fromEntries(LANES.map(l => [l, []]));
-    for (const item of items) groups[item.sector ?? 'Unclassified']?.push(item);
+    for (const item of items) {
+      const names = sectorNames(item);
+      if (!names.length) groups.Unclassified.push(item);
+      for (const name of names) groups[name]?.push(item);
+    }
     return groups;
   }, [items]);
+
+  /* Worst first, so the eye lands on the sector that needs attention rather
+   * than on whichever one happens to be alphabetically lucky. A sector with no
+   * CVEs has no score to rank and sorts last, never as a zero. Ties keep the
+   * fixed order, so the list does not reshuffle on a refresh. */
+  const orderedSectors = useMemo(() => {
+    const scoreOf = name => risk.data?.[name]?.risk_score ?? null;
+    return [...SECTORS].sort((a, b) => {
+      const x = scoreOf(a);
+      const y = scoreOf(b);
+      if (x === null && y === null) return SECTORS.indexOf(a) - SECTORS.indexOf(b);
+      if (x === null) return 1;
+      if (y === null) return -1;
+      if (y !== x) return y - x;
+      return SECTORS.indexOf(a) - SECTORS.indexOf(b);
+    });
+  }, [risk.data]);
+
+  const lanes = useMemo(() => [...orderedSectors, 'Unclassified'], [orderedSectors]);
 
   const sectorActors = (actors.data ?? []).filter(a =>
     (a.sectors || []).includes(selected)
@@ -93,7 +120,7 @@ export default function Overview() {
           }}
         >
           <div className="unit-list">
-            {SECTORS.map(name => (
+            {orderedSectors.map(name => (
               <button
                 key={name}
                 type="button"
@@ -149,7 +176,7 @@ export default function Overview() {
         ) : (
           <div className="scroll-x">
             <div style={{ minWidth: 760 }}>
-              {LANES.map(lane => (
+              {lanes.map(lane => (
                 <div className="lane" key={lane}>
                   <div
                     className={

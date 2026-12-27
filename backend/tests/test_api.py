@@ -264,7 +264,7 @@ class TestTimeline:
         assert len(body["items"]) == 7
         item = body["items"][0]
         assert set(item) == {
-            "id", "sector", "cvss", "severity", "kev", "published_at"
+            "id", "sector", "sectors", "cvss", "severity", "kev", "published_at"
         }
 
     async def test_is_ordered_oldest_first(self, client):
@@ -488,3 +488,150 @@ class TestSectorColumnAgreesWithTheFilter:
                 f"/api/cves?sector={option}&page_size=500")
             body = listed.json()
             assert body["counts"]["sector"][option] == body["total"], option
+
+
+class TestStripsMatchTheSectorLists:
+    """A sector's 90-day strip must hold exactly that sector's CVEs.
+
+    The strip reads /api/timeline and the list reads /api/cves?sector=. They
+    used to disagree: the timeline grouped on the single stored cves.sector
+    column, which is NULL for every CVE only a CISA advisory classifies, so
+    those CVEs were drawn on no strip at all while the list underneath happily
+    returned them. Water showed an empty strip above a list of rows.
+
+    The two agree on membership now. They still differ on time, and that is the
+    only difference allowed: the list is every CVE in the sector whenever it
+    was published, while the strip is a window, by default the last 90 days,
+    and a CVE with no publication date cannot be placed on it. Each test below
+    takes the window into account rather than hiding it.
+    """
+
+    WINDOW_DAYS = 90
+
+    @staticmethod
+    async def _strip(client, sector, days=90):
+        """The CVE ids drawn on one sector's strip."""
+        body = (await client.get(f"/api/timeline?days={days}")).json()
+        return {i["id"] for i in body["items"] if sector in i["sectors"]}
+
+    @staticmethod
+    async def _listed(client, sector, within=None):
+        """The CVE ids the sector's own list returns, optionally inside the
+        window the strip covers."""
+        body = (await client.get(
+            f"/api/cves?sector={sector}&page_size=500")).json()
+        rows = body["items"]
+        if within is not None:
+            rows = [r for r in rows
+                    if r["published"] and r["published"] >= within]
+        return {r["id"] for r in rows}
+
+    @staticmethod
+    async def _window_start(client, days=90):
+        return (await client.get(f"/api/timeline?days={days}")).json()["from"]
+
+    @staticmethod
+    async def _add_membership(factory, cve_id, sector, source="cisa"):
+        from backend.models import CveSector
+        async with factory() as s:
+            s.add(CveSector(cve_id=cve_id, sector=sector, source=source,
+                            evidence="ICSA-26-351-02"))
+            await s.commit()
+
+    @pytest.mark.parametrize("sector", ["Energy", "Telecom", "Finance", "Water"])
+    async def test_each_strip_holds_exactly_its_sectors_list(self, client, sector):
+        start = await self._window_start(client)
+        assert await self._strip(client, sector) == await self._listed(
+            client, sector, within=start)
+
+    async def test_an_advisory_only_sector_reaches_its_strip(self, client, seeded):
+        """The bug this class exists for.
+
+        CVE-2026-0005 is stored as Finance. A CISA advisory also names it for
+        Water, which is a membership and nothing else: cves.sector still reads
+        Finance. The Water strip must still draw it.
+        """
+        assert await self._strip(client, "Water") == set()      # before
+        await self._add_membership(seeded, "CVE-2026-0005", "Water")
+
+        start = await self._window_start(client)
+        strip = await self._strip(client, "Water")
+        assert strip == {"CVE-2026-0005"}
+        assert strip == await self._listed(client, "Water", within=start)
+
+    async def test_a_cve_in_two_sectors_is_drawn_on_both_strips(
+            self, client, seeded):
+        await self._add_membership(seeded, "CVE-2026-0003", "Water")
+        await self._add_membership(seeded, "CVE-2026-0003", "Telecom")
+
+        for sector in ("Water", "Telecom"):
+            assert "CVE-2026-0003" in await self._strip(client, sector), sector
+
+    async def test_a_membership_moves_the_strip_off_the_stored_column(
+            self, client, seeded):
+        """Once a CVE has memberships they replace the column, exactly as the
+        list filter treats them. A CVE stored as Energy but resolved to Water
+        alone is drawn on Water and not on Energy."""
+        await self._add_membership(seeded, "CVE-2026-0004", "Water")
+
+        assert "CVE-2026-0004" in await self._strip(client, "Water")
+        assert "CVE-2026-0004" not in await self._strip(client, "Energy")
+        start = await self._window_start(client)
+        for sector in ("Water", "Energy"):
+            assert await self._strip(client, sector) == await self._listed(
+                client, sector, within=start), sector
+
+    async def test_without_memberships_the_strip_falls_back_to_the_column(
+            self, client):
+        """Before the first resolve run cve_sectors is empty. The strip has to
+        fall back to the stored column, or every strip would be blank on a
+        fresh deployment."""
+        start = await self._window_start(client)
+        for sector in ("Energy", "Telecom", "Finance"):
+            listed = await self._listed(client, sector, within=start)
+            assert listed, sector
+            assert await self._strip(client, sector) == listed, sector
+
+    async def test_the_window_is_the_only_difference(self, client, seeded):
+        """A CVE published before the window is in the list and off the strip.
+
+        This is the one disagreement by design: the strip plots 90 days, the
+        list is not time-bounded. Narrowing the window to 5 days drops the
+        older Energy CVE from the strip while the list still returns it.
+        """
+        full = await self._strip(client, "Energy", days=90)
+        narrow = await self._strip(client, "Energy", days=5)
+        listed = await self._listed(client, "Energy")
+
+        assert narrow < full <= listed
+        # CVE-2026-0001 was published 10 days ago: inside 90, outside 5.
+        assert "CVE-2026-0001" in full and "CVE-2026-0001" not in narrow
+        assert "CVE-2026-0001" in listed
+        # Everything the narrow strip drops is still in the list.
+        assert (full - narrow) <= listed
+
+    async def test_a_cve_with_no_publication_date_is_on_no_strip(
+            self, client, seeded):
+        """An undated CVE cannot be placed across a window, so it is left off
+        rather than pinned to an invented date. It stays in the list."""
+        from backend.models import CVE as CveModel
+        from sqlalchemy import update
+        async with seeded() as s:
+            await s.execute(update(CveModel)
+                            .where(CveModel.cve_id == "CVE-2026-0003")
+                            .values(published_at=None))
+            await s.commit()
+
+        assert "CVE-2026-0003" not in await self._strip(client, "Telecom")
+        assert "CVE-2026-0003" in await self._listed(client, "Telecom")
+
+    async def test_the_timeline_still_carries_the_stored_column(self, client):
+        """`sector` stays in the payload for older readers; `sectors` is what
+        anything should group or filter on."""
+        items = (await client.get("/api/timeline?days=90")).json()["items"]
+        rows = {i["id"]: i for i in items}
+        assert rows["CVE-2026-0001"]["sector"] == "Energy"
+        assert rows["CVE-2026-0001"]["sectors"] == ["Energy"]
+        # Unclassified: no membership and no column.
+        assert rows["CVE-2026-0007"]["sector"] is None
+        assert rows["CVE-2026-0007"]["sectors"] == []

@@ -66,6 +66,29 @@ export function plural(n, one, many) {
   return `${n} ${n === 1 ? one : many}`;
 }
 
+/** Every sector a CVE belongs to.
+ *
+ * The resolved memberships when it has any, falling back to the single stored
+ * column only when it has none. That is the rule the API's own sector filter
+ * uses, so a list, a strip and an export built from this all agree.
+ *
+ * Both shapes the API returns are accepted: /api/cves carries an object per
+ * membership with the evidence behind it, /api/timeline carries plain names.
+ */
+export function sectorNames(row) {
+  const resolved = (row?.sectors ?? []).map(s =>
+    typeof s === 'string' ? s : s.sector
+  );
+  if (resolved.length) return resolved;
+  return row?.sector ? [row.sector] : [];
+}
+
+/** The same, as the single line a table cell or a CSV column shows. */
+export function sectorLabel(row) {
+  const names = sectorNames(row);
+  return names.length ? names.join(', ') : 'Unclassified';
+}
+
 /** Sentence-case a sector for running text: "energy", "telecom". */
 export function lower(sector) {
   return (sector || '').toLowerCase();
@@ -107,7 +130,7 @@ export const CSV_COLUMNS = [
   { label: 'CVE', get: r => r.id },
   { label: 'CVSS', get: r => r.cvss },
   { label: 'Severity', get: r => severityLabel(r.severity) },
-  { label: 'Sector', get: r => r.sector ?? 'Unclassified' },
+  { label: 'Sector', get: r => sectorLabel(r) },
   { label: 'Used in attacks (CISA KEV)', get: r => (r.kev ? 'yes' : 'no') },
   { label: 'KEV date added', get: r => r.kev_date_added ?? '' },
   { label: 'EPSS', get: r => (r.epss === null ? '' : r.epss) },

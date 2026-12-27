@@ -13,6 +13,7 @@ import {
   epss as fmtEpss,
   longDate,
   plural,
+  sectorLabel,
   severityLabel,
   toCsv,
 } from '../lib/format';
@@ -309,9 +310,7 @@ function Detail({ cve, onExport }) {
 
         <span style={{ color: 'var(--mute)' }}>Sector</span>
         <span>
-          {cve.sectors?.length
-            ? cve.sectors.map(s => s.sector).join(', ')
-            : (cve.sector ?? 'Unclassified')}
+          {sectorLabel(cve)}
         </span>
 
         {/* Why it is in that sector, and the advisory behind it when CISA said

@@ -7,7 +7,7 @@ import SectorStrip from '../components/SectorStrip';
 import { Loading } from '../components/Chrome';
 import { useEndpoint } from '../useApi';
 import { qs } from '../api';
-import { SECTORS, dayMonth } from '../lib/format';
+import { SECTORS, dayMonth, sectorNames } from '../lib/format';
 
 const PAGE_SIZE = 10;
 
@@ -49,7 +49,12 @@ export default function Sector() {
     );
   }
 
-  const strip = (timeline.data?.items ?? []).filter(i => i.sector === sector);
+  // The strip has to ask the same question the list below it asks, which is
+  // membership, not the stored column. Filtering on i.sector left this strip
+  // empty for a sector whose CVEs all come from CISA advisories.
+  const strip = (timeline.data?.items ?? []).filter(i =>
+    sectorNames(i).includes(sector)
+  );
   const kevCount = strip.filter(i => i.kev).length;
   const riskFor = risk.data?.[sector];
   const groups = (actors.data ?? []).filter(a => (a.sectors || []).includes(sector));

@@ -1,4 +1,9 @@
-import { cvss as fmtCvss, dayMonth, epss as fmtEpss } from '../lib/format';
+import {
+  cvss as fmtCvss,
+  dayMonth,
+  epss as fmtEpss,
+  sectorLabel,
+} from '../lib/format';
 
 /**
  * The CVE table.
@@ -107,9 +112,7 @@ export default function CveTable({
                   panel and the sector filter both place it in a sector. */}
               {show('sector') && (
                 <td>
-                  {row.sectors?.length
-                    ? row.sectors.map(s => s.sector).join(', ')
-                    : (row.sector ?? 'Unclassified')}
+                  {sectorLabel(row)}
                 </td>
               )}
               {show('published') && <td>{dayMonth(row.published)}</td>}

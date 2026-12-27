@@ -629,7 +629,18 @@ async def timeline(
     days: int = Query(90, ge=1, le=365),
     session: AsyncSession = Depends(get_session),
 ):
-    """Every CVE in the window, trimmed to what the 90-day strips need."""
+    """Every CVE in the window, trimmed to what the 90-day strips need.
+
+    `sectors` is the resolved list, by the same rule the CVE list's sector
+    filter uses: the memberships in cve_sectors, falling back to the stored
+    column only for a CVE that has none. A CVE a CISA advisory names for two
+    sectors belongs to both, so it is drawn on both strips.
+
+    `sector` is the single stored column, kept for older readers. Nothing
+    should group or filter on it: it is NULL for every CVE that only an
+    advisory classifies, which is what used to leave the Water strip empty
+    beside a Water list with rows in it.
+    """
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
     rows = (
         await session.execute(
@@ -641,6 +652,22 @@ async def timeline(
             .order_by(CVE.published_at.asc())
         )
     ).all()
+
+    memberships: dict[str, list[str]] = {}
+    if rows:
+        found = (await session.execute(
+            select(CveSector.cve_id, CveSector.sector)
+            .where(CveSector.cve_id.in_([r.cve_id for r in rows]))
+        )).all()
+        for cve_id, sector in found:
+            memberships.setdefault(cve_id, []).append(sector)
+
+    def sectors_for(row) -> list[str]:
+        resolved = memberships.get(row.cve_id)
+        if resolved:
+            return sorted(resolved)
+        return [row.sector] if row.sector else []
+
     return {
         "days": days,
         "from": cutoff.isoformat(),
@@ -649,6 +676,7 @@ async def timeline(
             {
                 "id": r.cve_id,
                 "sector": r.sector,
+                "sectors": sectors_for(r),
                 "cvss": float(r.cvss_score) if r.cvss_score is not None else None,
                 "severity": r.severity,
                 "kev": bool(r.kev),
