@@ -34,7 +34,7 @@ def _build_ssl():
 
     Defaults to "require": the connection is always encrypted, but the server
     certificate is not verified. Tightening to "verify-ca" / "verify-full"
-    later is an env-var change, not a code change (see README).
+    later is an env-var change, not a code change (see docs/configuration.md).
     """
     mode = os.getenv("DB_SSL_MODE", "require").strip().lower()
 

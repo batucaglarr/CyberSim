@@ -1,16 +1,28 @@
-# React + Vite
+# CyberSim frontend
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+The React single-page app for CyberSim. The project overview, architecture and quick start are in the [root README](../README.md).
 
-Currently, two official plugins are available:
+```bash
+npm install
+npm run dev      # http://localhost:5173
+npm run build    # production bundle into dist/
+npm run lint
+```
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+The app expects the backend on `http://localhost:8000`. To point it somewhere else, copy `.env.example` to `.env` and set `VITE_API_URL`. It is read at build time, so restart the dev server or rebuild after changing it.
 
-## React Compiler
+## Layout
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+| Path | Contents |
+|------|----------|
+| `src/api.js` | Every call to the backend, with retry and the base URL |
+| `src/useApi.js` | The fetch hook, including the 60 second refresh |
+| `src/pages/` | One file per route: overview, CVEs, sector, techniques, reports |
+| `src/components/` | Shared pieces: the nav, the CVE table, the 90-day strip, the score bars, the dotted map and the pager |
+| `src/lib/` | Formatting helpers and the strip geometry |
+| `src/data/` | The dot coordinates the world map is drawn from |
+| `vercel.json` | SPA rewrites, so client-side routes survive a refresh |
 
-## Expanding the ESLint configuration
+There is no chart or map library. Everything visual is SVG written by hand.
 
-If you are developing a production application, we recommend using TypeScript with type-aware lint rules enabled. Check out the [TS template](https://github.com/vitejs/vite/tree/main/packages/create-vite/template-react-ts) for information on how to integrate TypeScript and [`typescript-eslint`](https://typescript-eslint.io) in your project.
+Deployment settings are in [docs/deployment.md](../docs/deployment.md).
